@@ -1,0 +1,6 @@
+{
+  "name": "かたづけ一番：1Rゴミ屋敷清掃",
+  "description": "ゴミ屋敷の清掃員として、ワンルームマンションにぎっしり詰まったゴミを可燃・不燃に仕分けながら片付ける3Dおかたづけゲーム。",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
