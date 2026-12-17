@@ -1,14 +1,18 @@
+import { useEffect, useRef, useState } from 'react';
 import {
+  AlertTriangle,
+  Archive,
+  ArrowRightLeft,
   Bug,
-  ChevronDown,
-  ChevronUp,
   DoorOpen,
   Eye,
   Flashlight,
   FolderOpen,
-  Hand,
+  Magnet,
+  Menu,
+  PackageSearch,
   RotateCcw,
-  SlidersHorizontal,
+  ShoppingBag,
   SprayCan,
   Volume2,
   VolumeX,
@@ -20,30 +24,31 @@ import {
   STAGES,
 } from '../game/stages';
 import type {
+  ActiveSkillId,
+  ActiveSkillRuntimeHud,
   GameHudState,
   SkillId,
   StageRecord,
+  TrashCategory,
 } from '../game/types';
 
 interface GameHudProps {
   hud: GameHudState;
   records: Record<string, StageRecord>;
   muted: boolean;
-  dockCollapsed: boolean;
   stageMenuOpen: boolean;
   skillMenuOpen: boolean;
   clearPanelHidden: boolean;
   onToggleMute: () => void;
   onToggleHeadlamp: () => void;
-  onToggleDock: () => void;
   onOpenStageMenu: (open: boolean) => void;
   onOpenSkillMenu: (open: boolean) => void;
   onToggleClearPanel: () => void;
   onStartGame: () => void;
   onSelectStage: (stageId: string, startImmediately: boolean) => void;
   onRestart: () => void;
-  onSelectHand: (index: number) => void;
   onUnlockSkill: (skillId: SkillId) => void;
+  onActivateSkill: (skillId: ActiveSkillId) => void;
   onResetSkills: () => void;
   onResumePointerLock: () => void;
 }
@@ -55,25 +60,193 @@ function formatTime(sec: number): string {
   return `${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`;
 }
 
+function renderSkillGlyph(id: ActiveSkillId, className: string) {
+  switch (id) {
+    case 'colorSense':
+      return <Eye className={className} />;
+    case 'magnet':
+      return <Magnet className={className} />;
+    case 'autoSort':
+      return <ArrowRightLeft className={className} />;
+  }
+}
+
+type SkillPhase = 'idle' | 'active' | 'cooldown';
+
+function ActiveSkillIconButton({
+  skill,
+  onClick,
+}: {
+  skill: ActiveSkillRuntimeHud;
+  onClick: () => void;
+}) {
+  const unlocked = skill.level > 0;
+  const phase: SkillPhase = skill.isActive
+    ? 'active'
+    : skill.cooldownRemainingSec > 0
+      ? 'cooldown'
+      : 'idle';
+
+  const prevPhaseRef = useRef<SkillPhase>(phase);
+  const [flashKind, setFlashKind] = useState<'none' | 'end' | 'ready'>('none');
+  const [flashKey, setFlashKey] = useState(0);
+
+  useEffect(() => {
+    const prev = prevPhaseRef.current;
+    prevPhaseRef.current = phase;
+
+    if (prev === 'active' && phase === 'cooldown') {
+      setFlashKind('end');
+      setFlashKey((k) => k + 1);
+      const t = window.setTimeout(() => setFlashKind('none'), 360);
+      return () => window.clearTimeout(t);
+    }
+    if (prev === 'cooldown' && phase === 'idle') {
+      setFlashKind('ready');
+      setFlashKey((k) => k + 1);
+      const t = window.setTimeout(() => setFlashKind('none'), 380);
+      return () => window.clearTimeout(t);
+    }
+  }, [phase]);
+
+  // 0 -> 1 full clockwise revolution over exact duration or cooldown
+  const activeProgress =
+    phase === 'active' && skill.activeDurationSec > 0
+      ? Math.min(1, Math.max(0, 1 - skill.activeRemainingSec / skill.activeDurationSec))
+      : 0;
+  const cooldownProgress =
+    phase === 'cooldown' && skill.cooldownDurationSec > 0
+      ? Math.min(1, Math.max(0, 1 - skill.cooldownRemainingSec / skill.cooldownDurationSec))
+      : 0;
+
+  const sweepDeg =
+    phase === 'active'
+      ? activeProgress * 360
+      : phase === 'cooldown'
+        ? cooldownProgress * 360
+        : 0;
+
+  // SVG circle circumference (r = 21 => C ≈ 131.95)
+  const radius = 21;
+  const circumference = 2 * Math.PI * radius;
+  const strokeDashoffset =
+    phase === 'active'
+      ? circumference * (1 - activeProgress)
+      : phase === 'cooldown'
+        ? circumference * (1 - cooldownProgress)
+        : circumference;
+
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      title={`${skill.nameJa} [${skill.hotkey}]${unlocked ? ` Lv.${skill.level}` : '（未解放 · Tabで解放）'}`}
+      aria-label={`${skill.nameJa} ホットキー${skill.hotkey}`}
+      className={`relative flex h-14 w-14 items-center justify-center rounded-xl border transition-colors cursor-pointer select-none ${
+        !unlocked
+          ? 'border-white/10 bg-[#171614]/65 text-stone-600 hover:border-white/20'
+          : phase === 'active'
+            ? 'border-emerald-400/80 bg-[#112018]/92 text-emerald-200 shadow-lg'
+            : phase === 'cooldown'
+              ? 'border-red-500/55 bg-[#211313]/88 text-stone-400 shadow-lg'
+              : 'border-white/18 bg-[#171614]/88 text-stone-100 hover:border-amber-300/75 hover:text-white shadow-lg'
+      }`}
+    >
+      {/* Skill Icon */}
+      {renderSkillGlyph(skill.id, 'h-6 w-6 relative z-10')}
+
+      {/* Hotkey number (1-9) */}
+      <span
+        className={`font-mono-num absolute top-1 left-1.5 z-20 text-[10px] font-black leading-none ${
+          !unlocked
+            ? 'text-stone-600'
+            : phase === 'active'
+              ? 'text-emerald-300'
+              : phase === 'cooldown'
+                ? 'text-red-300'
+                : 'text-amber-300'
+        }`}
+      >
+        {skill.hotkey}
+      </span>
+
+      {/* Circular Clock-Style Radial Gauge Overlay (Green = Active, Red = Cooldown) */}
+      {(phase === 'active' || phase === 'cooldown') && (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-0 z-15 flex items-center justify-center"
+        >
+          {/* Clock Pie Fill */}
+          <div
+            className="h-11 w-11 rounded-full"
+            style={{
+              background:
+                phase === 'active'
+                  ? `conic-gradient(from 0deg, rgba(34, 197, 94, 0.44) ${sweepDeg}deg, rgba(34, 197, 94, 0.08) ${sweepDeg}deg)`
+                  : `conic-gradient(from 0deg, rgba(239, 68, 68, 0.5) ${sweepDeg}deg, rgba(239, 68, 68, 0.09) ${sweepDeg}deg)`,
+            }}
+          />
+          {/* Crisp Outer Clock Ring & Sweep Hand */}
+          <svg
+            viewBox="0 0 48 48"
+            className="absolute h-12 w-12 -rotate-90"
+          >
+            <circle
+              cx="24"
+              cy="24"
+              r={radius}
+              fill="none"
+              stroke={phase === 'active' ? 'rgba(74, 222, 128, 0.22)' : 'rgba(248, 113, 113, 0.22)'}
+              strokeWidth="2.5"
+            />
+            <circle
+              cx="24"
+              cy="24"
+              r={radius}
+              fill="none"
+              stroke={phase === 'active' ? '#4ade80' : '#f87171'}
+              strokeWidth="2.75"
+              strokeLinecap="butt"
+              strokeDasharray={circumference}
+              strokeDashoffset={strokeDashoffset}
+            />
+          </svg>
+        </div>
+      )}
+
+      {/* Brief Transition Flash Burst (Active End & Cooldown Complete) */}
+      {flashKind !== 'none' && (
+        <span
+          key={flashKey}
+          aria-hidden="true"
+          className={`pointer-events-none absolute inset-0 z-30 rounded-xl ${
+            flashKind === 'end'
+              ? 'animate-skill-flash-end bg-emerald-200/80 ring-2 ring-emerald-300'
+              : 'animate-skill-flash-ready bg-amber-100/85 ring-2 ring-white'
+          }`}
+        />
+      )}
+    </button>
+  );
+}
+
 export function GameHud({
   hud,
   records,
   muted,
-  dockCollapsed,
   stageMenuOpen,
   skillMenuOpen,
   clearPanelHidden,
   onToggleMute,
   onToggleHeadlamp,
-  onToggleDock,
   onOpenStageMenu,
   onOpenSkillMenu,
   onToggleClearPanel,
   onStartGame,
   onSelectStage,
   onRestart,
-  onSelectHand,
   onUnlockSkill,
+  onActivateSkill,
   onResetSkills,
   onResumePointerLock,
 }: GameHudProps) {
@@ -81,13 +254,37 @@ export function GameHud({
   const stageIdx = STAGES.findIndex((s) => s.id === stage.id);
   const nextStage = stageIdx >= 0 && stageIdx + 1 < STAGES.length ? STAGES[stageIdx + 1] : null;
 
-  const progressPct =
-    hud.totalItems > 0 ? Math.round((hud.clearedItems / hud.totalItems) * 100) : 0;
   const attempts = hud.correctCount + hud.mistakeCount;
   const accuracy = attempts > 0 ? Math.round((hud.correctCount / attempts) * 100) : 100;
   const clearRank = computeRank(accuracy, hud.elapsedSec, stage.targetTimeSec);
 
   const anyModalOpen = stageMenuOpen || skillMenuOpen;
+
+  const frontStackedItem =
+    hud.heldItems.length > 0
+      ? hud.heldItems[Math.min(hud.activeHandIndex, hud.heldItems.length - 1)]
+      : null;
+  const colorSenseActive = hud.activeSkills.some((sk) => sk.id === 'colorSense' && sk.isActive);
+  const headerDisplayItem: {
+    nameJa: string;
+    isValuable?: boolean;
+    isGokijet?: boolean;
+    category?: TrashCategory;
+  } | null = hud.holdingGokijet
+    ? { nameJa: 'ゴキジェット PRO', isGokijet: true }
+    : hud.holdingTrash
+      ? {
+          nameJa: hud.holdingTrash.nameJa,
+          isValuable: hud.holdingTrash.isValuable,
+          category: hud.holdingTrash.effectiveCategory,
+        }
+      : frontStackedItem
+        ? {
+            nameJa: frontStackedItem.nameJa,
+            isValuable: frontStackedItem.isValuable,
+            category: frontStackedItem.effectiveCategory,
+          }
+        : null;
 
   if (hud.webglError) {
     return (
@@ -102,151 +299,128 @@ export function GameHud({
 
   return (
     <div className="pointer-events-none fixed inset-0 z-10 flex flex-col justify-between">
-      {/* === TOP HUD BAR (Playing & Cleared) === */}
-      {hud.phase !== 'title' && (
-        <header className="pointer-events-auto flex items-center justify-between gap-4 border-b border-white/10 bg-[#171614]/92 px-5 py-2.5 text-stone-100">
-          {/* Zone 1: Stage & Progress */}
-          <div className="flex min-w-0 items-center gap-4">
-            <div className="flex items-baseline gap-2 truncate">
-              <span className="text-sm font-bold tracking-tight text-white whitespace-nowrap shrink-0">
-                {stage.code}
-              </span>
-              <span className="text-xs text-stone-400 truncate">{stage.titleJa}</span>
-            </div>
-
-            <div className="hidden sm:flex items-center gap-2.5 shrink-0">
-              <div className="h-2 w-20 overflow-hidden rounded-sm bg-stone-800">
-                <div
-                  className="h-full bg-amber-500 transition-transform duration-200 origin-left"
-                  style={{ transform: `scaleX(${progressPct / 100})` }}
-                />
-              </div>
-              <span className="font-mono-num text-xs text-stone-200 whitespace-nowrap">
-                ゴミ残 {hud.remainingItems.toLocaleString()}/{hud.totalItems.toLocaleString()}
-              </span>
-              <span aria-hidden="true" className="text-stone-600">·</span>
-              <span
-                className={`inline-flex items-center gap-1 font-mono-num text-xs whitespace-nowrap ${
-                  hud.roachesRemaining > 0 ? 'font-bold text-red-300' : 'text-emerald-300'
-                }`}
-              >
-                <Bug className="h-3.5 w-3.5 shrink-0" />
-                <span>
-                  {hud.roachesRemaining > 0
-                    ? `G残 ${hud.roachesRemaining}/${hud.roachesTotal}`
-                    : 'G駆除済'}
-                </span>
-              </span>
-            </div>
-          </div>
-
-          {/* Zone 2: Clean Unboxed Tabular Stats */}
-          <div className="hidden xl:flex items-center gap-3 text-xs text-stone-300 whitespace-nowrap shrink-0">
-            <span className="font-mono-num">満タン {hud.totalBagsSealed}袋</span>
-            <span aria-hidden="true" className="text-stone-600">·</span>
-            <span className="font-mono-num font-bold text-amber-300">
-              SP {hud.skillPoints}
-            </span>
-            <span aria-hidden="true" className="text-stone-600">·</span>
-            <span className="font-mono-num">正解率 {accuracy}%</span>
-            <span aria-hidden="true" className="text-stone-600">·</span>
-            <span className="font-mono-num">{formatTime(hud.elapsedSec)}</span>
-          </div>
-
-          {/* Zone 3: Primary Action Controls */}
-          <div className="flex items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={onToggleHeadlamp}
-              title="ヘッドランプ切替 (Shift)"
-              className={`flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                hud.headlampOn
-                  ? 'border-amber-300/80 bg-amber-400/20 text-amber-200 hover:bg-amber-400/30'
-                  : 'border-white/12 bg-stone-800/90 text-stone-300 hover:bg-stone-700'
-              }`}
-            >
-              <Flashlight className="h-3.5 w-3.5" />
-              <span className="hidden md:inline">ライト</span>
-              <span className="font-mono-num text-[11px]">
-                {hud.headlampOn ? 'ON' : 'OFF'}
-              </span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => onOpenSkillMenu(!skillMenuOpen)}
-              className={`flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                hud.skillPoints > 0
-                  ? 'border-amber-400/80 bg-amber-500 text-stone-950 hover:bg-amber-400'
-                  : 'border-white/12 bg-stone-800/90 text-stone-100 hover:bg-stone-700'
-              }`}
-            >
-              <SlidersHorizontal className="h-3.5 w-3.5" />
-              <span>スキル</span>
-              <span className="font-mono-num">({hud.skillPoints})</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => onOpenStageMenu(true)}
-              className="flex items-center gap-1.5 rounded-md border border-white/12 bg-stone-800/90 px-3 py-1.5 text-xs font-medium text-stone-100 hover:bg-stone-700 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <FolderOpen className="h-3.5 w-3.5" />
-              <span>案件</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={onRestart}
-              aria-label="最初からやり直す"
-              className="flex items-center gap-1.5 rounded-md border border-white/12 bg-stone-800/90 px-2.5 py-1.5 text-xs font-medium text-stone-100 hover:bg-stone-700 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <RotateCcw className="h-3.5 w-3.5" />
-              <span className="hidden lg:inline">やり直し</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={onToggleMute}
-              aria-label={muted ? '音声をオンにする' : '音声をミュートする'}
-              className="flex h-8 w-8 items-center justify-center rounded-md border border-white/12 bg-stone-800/90 text-stone-200 hover:bg-stone-700 transition-colors shrink-0 cursor-pointer"
-            >
-              {muted ? <VolumeX className="h-4 w-4" /> : <Volume2 className="h-4 w-4" />}
-            </button>
-          </div>
-        </header>
+      {/* === TOP-LEFT MENU BUTTON (Menu + Tab + Orange Dot when skill unlockable) === */}
+      {hud.phase !== 'title' && hud.phase !== 'gameover' && (
+        <button
+          type="button"
+          onClick={() => {
+            if (skillMenuOpen) {
+              onOpenSkillMenu(false);
+              onResumePointerLock();
+            } else {
+              onOpenSkillMenu(true);
+            }
+          }}
+          aria-label="メニュー・スキルを開く (Tab)"
+          title={
+            hud.hasUnlockableSkill
+              ? '獲得可能なスキルがあります (Tab)'
+              : 'メニュー・スキル (Tab)'
+          }
+          className={`pointer-events-auto fixed top-4 left-4 z-20 flex h-12 min-w-12 items-center justify-center gap-1.5 rounded-xl border px-3 transition-colors cursor-pointer select-none shadow-lg ${
+            skillMenuOpen
+              ? 'border-amber-300/80 bg-[#261f0d]/92 text-amber-200'
+              : 'border-white/15 bg-[#171614]/88 text-stone-200 hover:border-white/30 hover:bg-[#22201d]'
+          }`}
+        >
+          <Menu className="h-5 w-5" />
+          <span className="font-mono-num text-xs font-black">Tab</span>
+          {hud.hasUnlockableSkill && (
+            <span
+              aria-label="獲得可能スキルあり"
+              className="pointer-events-none absolute -top-1 -right-1 h-3 w-3 rounded-full bg-orange-500 ring-2 ring-[#171614]"
+            />
+          )}
+        </button>
       )}
 
-      {/* === POINTER LOCK HINT (Quiet single line when unlocked during play) === */}
-      {hud.phase === 'playing' && !hud.isPointerLocked && !anyModalOpen && (
-        <div className="pointer-events-none fixed top-14 left-1/2 z-20 -translate-x-1/2">
-          <div className="rounded-md border border-white/12 bg-[#171614]/88 px-3.5 py-1.5 text-xs text-stone-200 whitespace-nowrap">
-            画面クリックで一人称マウス視点ON（Escで解除 · 左ドラッグでも視点操作可）
-          </div>
+      {/* === TOP-CENTER ACTIVE ITEM NAME SLOT (Held > Front Stacked; Hidden when Empty) === */}
+      {hud.phase === 'playing' && !anyModalOpen && headerDisplayItem && (
+        <div
+          aria-live="polite"
+          className={`pointer-events-none fixed top-4 left-1/2 z-20 flex h-12 max-w-[calc(100vw-11rem)] -translate-x-1/2 items-center gap-2 rounded-xl border px-4 shadow-lg select-none ${
+            headerDisplayItem.isValuable
+              ? 'border-amber-400/70 bg-[#1e170b]/92 text-amber-100'
+              : headerDisplayItem.isGokijet
+                ? 'border-sky-400/65 bg-[#101c28]/92 text-sky-100'
+                : 'border-white/15 bg-[#171614]/88 text-white'
+          }`}
+        >
+          {headerDisplayItem.isValuable ? (
+            <PackageSearch className="h-4 w-4 shrink-0 text-amber-300" />
+          ) : headerDisplayItem.isGokijet ? (
+            <SprayCan className="h-4 w-4 shrink-0 text-sky-300" />
+          ) : colorSenseActive && headerDisplayItem.category ? (
+            <span
+              className="inline-block h-3 w-3 shrink-0 rounded-xs"
+              style={{ backgroundColor: CATEGORY_META[headerDisplayItem.category].colorHex }}
+            />
+          ) : null}
+          <span className="truncate text-sm font-bold tracking-tight">
+            {headerDisplayItem.nameJa}
+          </span>
         </div>
       )}
 
-      {/* === CENTER FIRST-PERSON CROSSHAIR & CONTEXTUAL TARGET LABEL === */}
+      {/* === TOP-RIGHT LIGHT TOGGLE BUTTON ONLY (No Top Menu Bar) === */}
+      {hud.phase !== 'title' && hud.phase !== 'gameover' && (
+        <button
+          type="button"
+          onClick={onToggleHeadlamp}
+          aria-label="ヘッドランプ切替 (R)"
+          title="ライト切替 (R)"
+          className={`pointer-events-auto fixed top-4 right-4 z-20 flex h-12 min-w-12 items-center justify-center gap-1.5 rounded-xl border px-3 transition-colors cursor-pointer select-none shadow-lg ${
+            hud.headlampOn
+              ? 'border-amber-300/80 bg-[#261f0d]/92 hover:bg-[#312810]'
+              : 'border-white/15 bg-[#171614]/88 hover:border-white/30 hover:bg-[#22201d]'
+          }`}
+        >
+          <Flashlight
+            className={`h-5 w-5 transition-colors ${
+              hud.headlampOn ? 'text-amber-300' : 'text-stone-400'
+            }`}
+          />
+          <span
+            className={`font-mono-num text-xs font-black ${
+              hud.headlampOn ? 'text-amber-200' : 'text-stone-300'
+            }`}
+          >
+            R
+          </span>
+        </button>
+      )}
+
+      {/* === CENTER FIRST-PERSON CROSSHAIR & MINIMAL TARGET NAME === */}
       {hud.phase === 'playing' && !anyModalOpen && (
         <div className="pointer-events-none fixed inset-0 z-10 flex items-center justify-center">
           <div className="relative flex flex-col items-center">
-            {/* Active Left-Click Hold Prompt above reticle */}
-            {(hud.holdingTrash || hud.holdingGokijet) && (
-              <div className="absolute -top-11 whitespace-nowrap rounded-md border border-amber-400/45 bg-[#171614]/92 px-3 py-1 text-[11px] font-bold text-amber-200 shadow-lg">
-                {hud.holdingGokijet ? (
-                  <span className="inline-flex items-center gap-1.5">
-                    <SprayCan className="h-3.5 w-3.5 text-sky-300" />
-                    <span>
-                      {hud.isSpraying
-                        ? 'ゴキジェット噴射中！'
-                        : 'ゴキジェット装備中 · 右クリック長押しで噴射 / 左離すで置く'}
-                    </span>
-                  </span>
-                ) : (
-                  <span>
-                    ホールド中：{hud.holdingTrash?.nameJa} · 右クリックでスタック / 左離すで落とす
-                  </span>
-                )}
+            {/* Success! / Miss! Sorting Popup */}
+            {hud.sortPopup && (
+              <div
+                key={hud.sortPopup.id}
+                className={`animate-sort-pop pointer-events-none absolute -top-16 whitespace-nowrap font-mono-num text-2xl font-black tracking-wide select-none ${
+                  hud.sortPopup.kind === 'success'
+                    ? 'text-emerald-300 drop-shadow-[0_2px_12px_rgba(16,185,129,0.75)]'
+                    : 'text-red-400 drop-shadow-[0_2px_12px_rgba(239,68,68,0.8)]'
+                }`}
+              >
+                {hud.sortPopup.kind === 'success' ? 'Success!' : 'Miss!'}
+              </div>
+            )}
+
+            {/* Stuffed Bag Hold-to-Open Progress Gauge */}
+            {hud.bagOpenProgress > 0 && (
+              <div className="absolute -top-14 w-56 rounded-lg border border-sky-400/70 bg-[#121a24]/92 px-3 py-2 shadow-xl">
+                <div className="flex items-center justify-between text-[11px] font-bold text-sky-200">
+                  <span>{hud.bagOpenLabelJa ?? '開封中…'}</span>
+                  <span className="font-mono-num">{Math.round(hud.bagOpenProgress * 100)}%</span>
+                </div>
+                <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-sm bg-stone-800">
+                  <div
+                    className="h-full bg-sky-400 transition-transform duration-75 origin-left"
+                    style={{ transform: `scaleX(${Math.min(1, hud.bagOpenProgress)})` }}
+                  />
+                </div>
               </div>
             )}
 
@@ -257,11 +431,13 @@ export function GameHud({
                   ? 'scale-150 border-sky-300 bg-sky-300/50'
                   : hud.lookTarget?.kind === 'cockroach'
                     ? 'scale-125 border-red-400 bg-red-400/40'
-                    : hud.lookTarget?.kind === 'gokijet'
+                    : hud.lookTarget?.kind === 'stuffed_bag' || hud.lookTarget?.kind === 'gokijet'
                       ? 'scale-125 border-sky-400 bg-sky-400/40'
-                      : hud.lookTarget
-                        ? 'scale-125 border-amber-300 bg-amber-300/40'
-                        : 'border-white/85 bg-transparent'
+                      : hud.lookTarget?.kind === 'valuable' || hud.lookTarget?.kind === 'keepsake_box'
+                        ? 'scale-150 border-amber-400 bg-amber-400/50'
+                        : hud.lookTarget
+                          ? 'scale-125 border-amber-300 bg-amber-300/40'
+                          : 'border-white/85 bg-transparent'
               }`}
               style={
                 hud.lookTarget?.category
@@ -273,53 +449,51 @@ export function GameHud({
               }
             />
 
-            {/* Contextual inspection readout just under reticle */}
-            {hud.lookTarget && (
-              <div className="absolute top-6 whitespace-nowrap rounded-lg border border-white/14 bg-[#171614]/92 px-3.5 py-2 text-center shadow-lg">
-                <div className="flex items-center justify-center gap-2 text-xs font-bold text-white">
-                  {hud.lookTarget.category && (
-                    <span
-                      className="inline-block h-2.5 w-2.5 rounded-xs shrink-0"
-                      style={{ backgroundColor: CATEGORY_META[hud.lookTarget.category].colorHex }}
-                    />
-                  )}
-                  {hud.lookTarget.kind === 'door' && (
-                    <DoorOpen className="h-3.5 w-3.5 text-amber-300 shrink-0" />
-                  )}
-                  {hud.lookTarget.kind === 'gokijet' && (
-                    <SprayCan className="h-3.5 w-3.5 text-sky-300 shrink-0" />
-                  )}
-                  {hud.lookTarget.kind === 'cockroach' && (
-                    <Bug className="h-3.5 w-3.5 text-red-400 shrink-0" />
-                  )}
-                  <span>{hud.lookTarget.nameJa}</span>
-                  {hud.lookTarget.sizeLabelJa && (
-                    <>
-                      <span aria-hidden="true" className="text-stone-500">·</span>
-                      <span className="text-stone-300">大きさ {hud.lookTarget.sizeLabelJa}</span>
-                    </>
-                  )}
-                  {hud.lookTarget.bagFillPct !== undefined && (
-                    <>
-                      <span aria-hidden="true" className="text-stone-500">·</span>
-                      <span className="font-mono-num text-amber-300">
-                        容量 {hud.lookTarget.bagFillPct}%
-                      </span>
-                    </>
-                  )}
+            {/* Target Label: Strictly NAME ONLY for Trash; Minimal for other world interactables */}
+            {hud.lookTarget && hud.bagOpenProgress === 0 && (
+              hud.lookTarget.kind === 'trash' ? (
+                <div className="absolute top-5 whitespace-nowrap rounded-md bg-[#171614]/84 px-2.5 py-1 text-xs font-bold text-white shadow">
+                  {hud.lookTarget.nameJa}
                 </div>
-                {hud.lookTarget.kind === 'trash' && hud.lookTarget.category && (
-                  <div
-                    className="mt-0.5 text-[11px] font-bold"
-                    style={{ color: CATEGORY_META[hud.lookTarget.category].colorHex }}
-                  >
-                    仕分けアイ判定：{CATEGORY_META[hud.lookTarget.category].nameJa}
+              ) : (
+                <div
+                  className={`absolute top-5 whitespace-nowrap rounded-md border px-3 py-1.5 text-center shadow-lg ${
+                    hud.lookTarget.kind === 'valuable' || hud.lookTarget.kind === 'keepsake_box'
+                      ? 'border-amber-400/65 bg-[#1e170b]/92'
+                      : hud.lookTarget.kind === 'stuffed_bag'
+                        ? 'border-sky-400/55 bg-[#111924]/92'
+                        : 'border-white/12 bg-[#171614]/88'
+                  }`}
+                >
+                  <div className="flex items-center justify-center gap-1.5 text-xs font-bold text-white">
+                    {hud.lookTarget.category && (
+                      <span
+                        className="inline-block h-2.5 w-2.5 rounded-xs shrink-0"
+                        style={{ backgroundColor: CATEGORY_META[hud.lookTarget.category].colorHex }}
+                      />
+                    )}
+                    {(hud.lookTarget.kind === 'door' || hud.lookTarget.kind === 'interior_door') && (
+                      <DoorOpen className="h-3.5 w-3.5 text-amber-300 shrink-0" />
+                    )}
+                    {hud.lookTarget.kind === 'gokijet' && (
+                      <SprayCan className="h-3.5 w-3.5 text-sky-300 shrink-0" />
+                    )}
+                    {hud.lookTarget.kind === 'cockroach' && (
+                      <Bug className="h-3.5 w-3.5 text-red-400 shrink-0" />
+                    )}
+                    {hud.lookTarget.kind === 'stuffed_bag' && (
+                      <ShoppingBag className="h-3.5 w-3.5 text-sky-300 shrink-0" />
+                    )}
+                    {hud.lookTarget.kind === 'valuable' && (
+                      <PackageSearch className="h-3.5 w-3.5 text-amber-300 shrink-0" />
+                    )}
+                    {hud.lookTarget.kind === 'keepsake_box' && (
+                      <Archive className="h-3.5 w-3.5 text-amber-300 shrink-0" />
+                    )}
+                    <span>{hud.lookTarget.nameJa}</span>
                   </div>
-                )}
-                <div className="mt-0.5 text-[11px] text-amber-200">
-                  {hud.lookTarget.actionHintJa}
                 </div>
-              </div>
+              )
             )}
           </div>
         </div>
@@ -328,7 +502,7 @@ export function GameHud({
       {/* === TITLE / WORK-ORDER BRIEFING OVERLAY === */}
       {hud.phase === 'title' && (
         <div className="pointer-events-none flex flex-1 items-center justify-center p-5 sm:justify-start sm:pl-10">
-          <div className="pointer-events-auto max-h-[92vh] w-full max-w-lg overflow-y-auto rounded-xl border border-white/14 bg-[#171614]/95 p-6 text-stone-100 shadow-2xl">
+          <div className="pointer-events-auto max-h-[92vh] w-full max-w-lg overflow-y-auto rounded-xl border border-white/14 bg-[#171614]/96 p-6 text-stone-100 shadow-2xl">
             <div className="flex items-center justify-between text-xs text-stone-400">
               <span>一人称3D ゴミ屋敷清掃シミュレーター</span>
               <button
@@ -345,12 +519,14 @@ export function GameHud({
               かたづけ一番
             </h1>
             <p className="mt-1.5 text-sm leading-relaxed text-stone-300">
-              閉まった203号室の玄関ドアを開けると、目線の上までぎっしり詰まった暗闇のゴミ屋敷。Shiftでヘッドランプを点け、ゴミを分別しながら物陰に潜むゴキブリも一掃しよう。
+              玄関ドアの張り紙で部屋主の「探し物」を確認し、暗闇のゴミ屋敷へ突入。パンパンのゴミ袋を長押しで開封し、探し物は外の回収BOXへ、ゴミは分別して片付けよう。
             </p>
 
-            {/* 4 Escalating Stages */}
+            {/* 4 Escalating Stages with Expanding Room Layouts */}
             <div className="mt-4 border-t border-white/10 pt-4">
-              <div className="text-xs font-medium text-stone-400">依頼案件（徐々に分別が厳格化）</div>
+              <div className="text-xs font-medium text-stone-400">
+                依頼案件（間取り拡大・ゴミ袋・分別が段階的に増加）
+              </div>
               <div className="mt-2 grid grid-cols-1 gap-2">
                 {STAGES.map((s) => {
                   const active = s.id === stage.id;
@@ -373,8 +549,9 @@ export function GameHud({
                           <span className="truncate">{s.titleJa}</span>
                         </div>
                         <div className="mt-0.5 text-xs text-stone-400">
-                          {s.activeCategories.length}分別 · ゴミ {s.totalItems >= 1000 ? `最大${s.totalItems.toLocaleString()}` : s.totalItems.toLocaleString()}個 · ゴキブリ {s.roachCount}匹
-                          {rec && ` · 最高 ${rec.bestRank} (${formatTime(rec.bestTimeSec)})`}
+                          {s.layoutLabelJa} · 天気:{s.weatherLabelJa} · {s.activeCategories.length}分別 · ゴミ{s.totalItems.toLocaleString()}個
+                          {s.stuffedBagCount > 0 ? ` · 袋${s.stuffedBagCount}個` : ''} · 探し物{s.valuableCount}個 · G{s.roachCount}匹
+                          {rec && ` · 最高${rec.bestRank}`}
                         </div>
                       </div>
                       <span className="font-mono-num text-xs font-bold text-amber-400 whitespace-nowrap shrink-0">
@@ -386,7 +563,7 @@ export function GameHud({
               </div>
             </div>
 
-            {/* Active Sorting Categories for Selected Stage (Unboxed inline list, zero pills) */}
+            {/* Active Sorting Categories for Selected Stage */}
             <div className="mt-4 border-t border-white/10 pt-3.5">
               <div className="text-xs font-medium text-stone-400">
                 この案件の分別ルール（入口の外に設置）
@@ -410,10 +587,10 @@ export function GameHud({
             {/* Controls Summary */}
             <div className="mt-4 border-t border-white/10 pt-3.5 text-xs leading-relaxed text-stone-300">
               <span className="font-bold text-white">操作方法：</span>
-              WASDで歩行 · <span className="font-bold text-amber-300">Spaceでジャンプ（ゴミに乗る）</span> ·{' '}
-              <span className="font-bold text-amber-300">Shiftでヘッドランプ</span> ·{' '}
-              <span className="font-bold text-amber-300">左クリック長押しでホールド（離すと落とす・投入）</span> ·{' '}
-              ホールド中に<span className="font-bold text-amber-300">右クリックでスタック / ゴキジェット噴射</span>
+              WASD移動 · Spaceジャンプ · <span className="font-bold text-amber-300">Rライト</span> ·{' '}
+              <span className="font-bold text-amber-300">左クリック：ホールド / 2回目でスタック（袋は長押し開封）</span> ·{' '}
+              <span className="font-bold text-amber-300">右クリック：スローイング / 空手時はスタック取り出し / ゴキジェット噴射</span> ·{' '}
+              <span className="font-bold text-sky-300">1〜3：発動スキル</span> · Tab：メニュー
             </div>
 
             <button
@@ -421,22 +598,53 @@ export function GameHud({
               onClick={onStartGame}
               className="mt-5 w-full rounded-lg bg-amber-500 px-5 py-3 text-sm font-black text-stone-950 hover:bg-amber-400 active:scale-[0.99] transition-all cursor-pointer whitespace-nowrap"
             >
-              清掃を開始する（{stage.code}）
+              清掃を開始する（{stage.code} · {stage.layoutLabelJa}）
             </button>
           </div>
         </div>
       )}
 
-      {/* === FEEDBACK TOAST === */}
-      {hud.phase === 'playing' && hud.feedback && !anyModalOpen && (
-        <div className="pointer-events-none fixed bottom-28 left-1/2 z-20 -translate-x-1/2 px-4">
+      {/* === PROTAGONIST IDLE-HOLD INNER THOUGHT (Flavor Text + Trash Category) === */}
+      {hud.phase === 'playing' && hud.holdThought && !anyModalOpen && (
+        <div className="animate-thought-in pointer-events-none fixed bottom-24 left-1/2 z-20 w-full max-w-md -translate-x-1/2 px-4">
+          <div
+            className={`rounded-xl border px-4 py-3 shadow-2xl ${
+              hud.holdThought.isValuable
+                ? 'border-amber-400/70 bg-[#1e160a]/94 text-amber-50'
+                : 'border-white/16 bg-[#141413]/92 text-stone-100'
+            }`}
+          >
+            <div className="flex items-center justify-between gap-3 text-xs">
+              <span className="font-bold text-stone-300 truncate">{hud.holdThought.itemNameJa}</span>
+              <span className="inline-flex items-center gap-1.5 font-black whitespace-nowrap shrink-0">
+                {hud.holdThought.categoryColorHex && (
+                  <span
+                    className="inline-block h-2.5 w-2.5 rounded-xs shrink-0"
+                    style={{ backgroundColor: hud.holdThought.categoryColorHex }}
+                  />
+                )}
+                <span className={hud.holdThought.isValuable ? 'text-amber-300' : 'text-white'}>
+                  {hud.holdThought.categoryLabelJa}
+                </span>
+              </span>
+            </div>
+            <p className="mt-1.5 text-xs leading-relaxed text-stone-300">
+              「{hud.holdThought.flavorJa}」
+            </p>
+          </div>
+        </div>
+      )}
+
+      {/* === FEEDBACK TOAST (Hidden when holdThought is shown so they never overlap) === */}
+      {hud.phase === 'playing' && hud.feedback && !hud.holdThought && !anyModalOpen && (
+        <div className="pointer-events-none fixed bottom-24 left-1/2 z-20 -translate-x-1/2 px-4">
           <div
             className={`rounded-lg border px-4 py-2 text-center shadow-lg ${
               hud.feedback.type === 'wrong'
-                ? 'border-red-500/60 bg-[#2a1212]/95 text-red-100'
-                : hud.feedback.type === 'bag_full'
-                  ? 'border-amber-400/60 bg-[#261f0e]/95 text-amber-100'
-                  : 'border-white/12 bg-[#171614]/92 text-stone-100'
+                ? 'border-red-500/60 bg-[#2a1212]/94 text-red-100'
+                : hud.feedback.type === 'bag_full' || hud.feedback.type === 'valuable'
+                  ? 'border-amber-400/70 bg-[#261d0b]/94 text-amber-100'
+                  : 'border-white/12 bg-[#171614]/90 text-stone-100'
             }`}
           >
             <div className="text-xs font-bold sm:text-sm whitespace-nowrap">
@@ -451,120 +659,34 @@ export function GameHud({
         </div>
       )}
 
-      {/* === COLLAPSIBLE BOTTOM CONTROL DOCK (Hand Slots + Key Guide) === */}
-      {hud.phase !== 'title' && (
-        <div className="pointer-events-none fixed bottom-4 left-1/2 z-20 flex w-[min(940px,94vw)] -translate-x-1/2 flex-col items-center">
-          <button
-            type="button"
-            onClick={onToggleDock}
-            className="pointer-events-auto mb-1.5 flex items-center gap-1 rounded-md border border-white/12 bg-[#171614]/92 px-3 py-1 text-[11px] font-medium text-stone-300 hover:text-white transition-colors cursor-pointer whitespace-nowrap"
-          >
-            {dockCollapsed ? (
-              <>
-                <ChevronUp className="h-3.5 w-3.5" />
-                <span>手持ち・操作を表示 (H)</span>
-              </>
-            ) : (
-              <>
-                <ChevronDown className="h-3.5 w-3.5" />
-                <span>手持ち・操作を隠す (H)</span>
-              </>
-            )}
-          </button>
-
-          <div
-            className={`pointer-events-auto w-full rounded-xl border border-white/12 bg-[#171614]/94 px-4 py-2.5 text-stone-100 shadow-2xl transition-all duration-200 ${
-              dockCollapsed
-                ? 'pointer-events-none translate-y-24 opacity-0'
-                : 'translate-y-0 opacity-100'
-            }`}
-          >
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              {/* Active Hold + Stack Slots */}
-              <div className="flex flex-wrap items-center gap-2">
-                <div className="flex items-center gap-1.5 pr-1 text-xs text-stone-400 whitespace-nowrap">
-                  <Hand className="h-3.5 w-3.5" />
-                  <span className="font-mono-num">
-                    スタック {hud.heldItems.length}/{hud.carryCapacity}
-                  </span>
-                </div>
-
-                {hud.holdingGokijet && (
-                  <div className="flex items-center gap-1.5 rounded-lg border border-sky-400/75 bg-sky-500/20 px-2.5 py-1.5 text-xs font-bold text-sky-100 whitespace-nowrap shrink-0">
-                    <SprayCan className="h-3.5 w-3.5 text-sky-300" />
-                    <span>{hud.isSpraying ? 'ゴキジェット噴射中' : 'ゴキジェット装備'}</span>
-                  </div>
-                )}
-
-                {hud.holdingTrash && (
-                  <div className="flex items-center gap-1.5 rounded-lg border border-amber-300/80 bg-amber-400/20 px-2.5 py-1.5 text-xs font-bold text-amber-100 whitespace-nowrap shrink-0">
-                    <span className="text-[10px] text-amber-300">ホールド</span>
-                    <span className="max-w-[115px] truncate">{hud.holdingTrash.nameJa}</span>
-                  </div>
-                )}
-
-                {Array.from({ length: hud.carryCapacity }).map((_, idx) => {
-                  const held = hud.heldItems[idx];
-                  const isActive = held !== undefined && idx === hud.activeHandIndex;
-                  const slotLabel = `枠${idx + 1}`;
-                  const showCatColor = held && hud.skills.colorSense >= 1;
-                  return (
-                    <button
-                      key={idx}
-                      type="button"
-                      onClick={() => held && onSelectHand(idx)}
-                      className={`flex items-center gap-2 rounded-lg border px-2.5 py-1.5 text-left text-xs transition-colors whitespace-nowrap shrink-0 ${
-                        isActive
-                          ? 'border-amber-400 bg-amber-500/18 text-white cursor-pointer'
-                          : held
-                            ? 'border-white/15 bg-stone-800/85 text-stone-200 hover:border-white/30 cursor-pointer'
-                            : 'border-white/8 bg-stone-900/60 text-stone-500 cursor-default'
-                      }`}
-                    >
-                      <span className="font-mono-num text-[10px] text-stone-400">
-                        {slotLabel}
-                      </span>
-                      {held ? (
-                        <span className="flex items-center gap-1.5 font-bold">
-                          {showCatColor && (
-                            <span
-                              className="inline-block h-2 w-2 rounded-xs shrink-0"
-                              style={{
-                                backgroundColor: CATEGORY_META[held.effectiveCategory].colorHex,
-                              }}
-                            />
-                          )}
-                          <span className="max-w-[115px] truncate">{held.nameJa}</span>
-                          <span className="font-mono-num text-[10px] text-stone-400">
-                            ({held.sizeLabelJa})
-                          </span>
-                        </span>
-                      ) : (
-                        <span>空き</span>
-                      )}
-                    </button>
-                  );
-                })}
-              </div>
-
-              {/* Compact Controls Reminder */}
-              <div className="text-[11px] text-stone-400 whitespace-nowrap">
-                左長押し:ホールド(離す:落とす) · 右:スタック/噴射 · Space:ジャンプ · Shift:ライト · Q/ホイール:切替
-              </div>
-            </div>
-          </div>
+      {/* === BOTTOM-CENTER ACTIVE SKILL ICONS ONLY (1-9 Hotkeys + Circular Clock Gauges) === */}
+      {hud.phase === 'playing' && !anyModalOpen && hud.activeSkills.length > 0 && (
+        <div className="pointer-events-auto fixed bottom-5 left-1/2 z-20 flex -translate-x-1/2 items-center gap-2.5">
+          {hud.activeSkills.map((sk) => (
+            <ActiveSkillIconButton
+              key={sk.id}
+              skill={sk}
+              onClick={() => {
+                if (sk.level === 0) {
+                  onOpenSkillMenu(true);
+                } else {
+                  onActivateSkill(sk.id);
+                }
+              }}
+            />
+          ))}
         </div>
       )}
 
-      {/* === SKILL TREE MODAL (Tab / スキルボタン) === */}
+      {/* === SKILL TREE MODAL (Tab) === */}
       {skillMenuOpen && (
-        <div className="pointer-events-auto fixed inset-0 z-40 flex items-center justify-center bg-black/72 p-4">
-          <div className="max-h-[90vh] w-full max-w-xl overflow-y-auto rounded-xl border border-white/14 bg-[#171614] p-6 text-stone-100 shadow-2xl">
-            <div className="flex items-center justify-between">
+        <div className="pointer-events-auto fixed inset-0 z-40 flex items-center justify-center bg-black/75 p-4">
+          <div className="max-h-[90vh] w-full max-w-2xl overflow-y-auto rounded-xl border border-white/14 bg-[#171614] p-6 text-stone-100 shadow-2xl">
+            <div className="flex items-center justify-between gap-4">
               <div>
                 <h2 className="text-lg font-black text-white">清掃員スキル解放</h2>
                 <p className="mt-0.5 text-xs text-stone-400">
-                  ゴミ袋が満タンになるたびにスキルポイント獲得（大きいゴミほど袋が早く満タンになります）
+                  ゴミ袋満タン・探し物回収・ゴキブリ全滅でSP獲得。発動型スキルは1〜9キーで発動。
                 </p>
               </div>
               <div className="flex items-center gap-3 shrink-0">
@@ -593,21 +715,27 @@ export function GameHud({
                 const isMax = lv >= sk.maxLevel;
                 const nextCost = isMax ? 0 : sk.costs[lv];
                 const canAfford = !isMax && hud.skillPoints >= nextCost;
+                const curSpec = sk.activeSpecs?.[lv];
                 return (
                   <div
                     key={sk.id}
-                    className="flex flex-col justify-between gap-3 rounded-lg border border-white/10 bg-stone-900/80 p-4 sm:flex-row sm:items-center"
+                    className="flex flex-col justify-between gap-3 rounded-lg border border-white/10 bg-stone-900/85 p-4 sm:flex-row sm:items-center"
                   >
                     <div className="min-w-0">
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        {sk.isActive && sk.hotkeyLabel && (
+                          <span className="font-mono-num text-xs font-black text-amber-300">
+                            [{sk.hotkeyLabel}]
+                          </span>
+                        )}
                         <span className="text-sm font-bold text-white">{sk.nameJa}</span>
                         <span aria-hidden="true" className="text-stone-600">·</span>
                         <span className="font-mono-num text-xs text-amber-300">
-                          Lv.{lv} / {sk.maxLevel} ({sk.levelLabels[lv]})
+                          Lv.{lv} / {sk.maxLevel}（{sk.levelLabels[lv]}）
                         </span>
                       </div>
                       <p className="mt-1 text-xs leading-relaxed text-stone-400">{sk.descJa}</p>
-                      <div className="mt-2 flex items-center gap-1.5">
+                      <div className="mt-2 flex flex-wrap items-center gap-1.5">
                         {Array.from({ length: sk.maxLevel }).map((_, i) => (
                           <div
                             key={i}
@@ -617,8 +745,8 @@ export function GameHud({
                           />
                         ))}
                         {!isMax && (
-                          <span className="ml-2 text-[11px] text-stone-300">
-                            次：{sk.levelLabels[lv + 1]}
+                          <span className="ml-2 text-[11px] font-medium text-sky-300">
+                            {curSpec ? curSpec.upgradeNoteJa : `次：${sk.levelLabels[lv + 1]}`}
                           </span>
                         )}
                       </div>
@@ -649,8 +777,38 @@ export function GameHud({
               })}
             </div>
 
-            <div className="mt-5 flex items-center justify-between border-t border-white/10 pt-3 text-xs text-stone-400">
-              <span>スキルとSPは自動保存されます</span>
+            <div className="mt-5 flex flex-wrap items-center justify-between gap-3 border-t border-white/10 pt-3 text-xs text-stone-400">
+              <div className="flex items-center gap-3">
+                <button
+                  type="button"
+                  onClick={() => onOpenStageMenu(true)}
+                  className="inline-flex items-center gap-1 text-stone-300 hover:text-white cursor-pointer whitespace-nowrap"
+                >
+                  <FolderOpen className="h-3.5 w-3.5" />
+                  <span>案件選択</span>
+                </button>
+                <span aria-hidden="true" className="text-stone-600">·</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onOpenSkillMenu(false);
+                    onRestart();
+                  }}
+                  className="inline-flex items-center gap-1 text-stone-300 hover:text-white cursor-pointer whitespace-nowrap"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  <span>やり直し</span>
+                </button>
+                <span aria-hidden="true" className="text-stone-600">·</span>
+                <button
+                  type="button"
+                  onClick={onToggleMute}
+                  className="inline-flex items-center gap-1 text-stone-300 hover:text-white cursor-pointer whitespace-nowrap"
+                >
+                  {muted ? <VolumeX className="h-3.5 w-3.5" /> : <Volume2 className="h-3.5 w-3.5" />}
+                  <span>{muted ? '消音中' : '音声ON'}</span>
+                </button>
+              </div>
               <button
                 type="button"
                 onClick={onResetSkills}
@@ -663,12 +821,60 @@ export function GameHud({
         </div>
       )}
 
+      {/* === ANGRY ROOM-OWNER GAME OVER OVERLAY === */}
+      {hud.phase === 'gameover' && (
+        <div className="pointer-events-auto fixed inset-0 z-40 flex items-center justify-center bg-[#1c0606]/86 p-4">
+          <div className="w-full max-w-md rounded-xl border border-red-500/80 bg-[#1a0c0c] p-6 text-stone-100 shadow-2xl">
+            <div className="flex items-center gap-2 text-xs font-black tracking-wider text-red-400">
+              <AlertTriangle className="h-4 w-4 shrink-0" />
+              <span>GAME OVER · 部屋主が激怒！</span>
+            </div>
+
+            <h2 className="mt-2.5 text-xl font-black text-white">
+              大事な探し物を捨ててしまいました…
+            </h2>
+            {hud.gameOverItemNameJa && (
+              <p className="mt-1 text-xs font-bold text-amber-300">
+                誤って廃棄したアイテム：{hud.gameOverItemNameJa}
+              </p>
+            )}
+
+            <blockquote className="mt-4 rounded-lg border border-red-500/40 bg-red-950/55 px-4 py-3 text-sm font-bold leading-relaxed text-red-100">
+              {hud.gameOverReasonJa ?? '「大事なものをゴミと一緒に捨てるなんて許さない！」'}
+            </blockquote>
+
+            <p className="mt-3 text-xs leading-relaxed text-stone-300">
+              玄関ドアに貼られた「探し物リスト」の品は、ゴミ箱に入れずドア横の
+              <span className="font-bold text-amber-300">「拾い物回収BOX」</span>
+              へ入れて確保してください。
+            </p>
+
+            <div className="mt-5 flex items-center gap-2.5">
+              <button
+                type="button"
+                onClick={onRestart}
+                className="flex-1 rounded-lg bg-red-500 px-4 py-2.5 text-sm font-black text-white hover:bg-red-400 transition-colors whitespace-nowrap cursor-pointer"
+              >
+                この案件をやり直す
+              </button>
+              <button
+                type="button"
+                onClick={() => onOpenStageMenu(true)}
+                className="rounded-lg border border-white/15 bg-stone-800 px-4 py-2.5 text-sm font-bold text-stone-200 hover:bg-stone-700 transition-colors whitespace-nowrap cursor-pointer"
+              >
+                案件選択
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* === STAGE CLEAR REPORT OVERLAY === */}
       {hud.phase === 'cleared' && !clearPanelHidden && !anyModalOpen && (
         <div className="pointer-events-none fixed inset-0 z-30 flex items-center justify-center p-4">
           <div className="pointer-events-auto w-full max-w-md rounded-xl border border-amber-400/40 bg-[#171614]/96 p-6 text-stone-100 shadow-2xl">
             <div className="flex items-center justify-between text-xs text-stone-400">
-              <span>清掃完了レポート · {stage.code}</span>
+              <span>清掃完了レポート · {stage.code}（{stage.layoutLabelJa}）</span>
               <button
                 type="button"
                 onClick={onToggleClearPanel}
@@ -683,7 +889,7 @@ export function GameHud({
               <div>
                 <h2 className="text-xl font-black text-white">{stage.titleJa}</h2>
                 <p className="mt-0.5 text-xs text-stone-300">
-                  ゴミの分別とゴキブリ駆除をすべて完了しました！
+                  ゴミ分別・探し物回収・ゴキブリ駆除をすべて完了しました！
                 </p>
               </div>
               <div className="text-right">
@@ -706,9 +912,9 @@ export function GameHud({
                 <span className="font-mono-num font-bold text-white">{accuracy}%</span>
               </div>
               <div className="flex items-baseline justify-between">
-                <span className="text-xs text-stone-400">満タン袋 / 駆除G</span>
+                <span className="text-xs text-stone-400">探し物 / 駆除G</span>
                 <span className="font-mono-num font-bold text-stone-200">
-                  {hud.totalBagsSealed}袋 · {hud.roachesTotal}匹
+                  {hud.valuablesRecovered}/{hud.valuablesTotal} · {hud.roachesTotal}匹
                 </span>
               </div>
               <div className="flex items-baseline justify-between">
@@ -751,7 +957,7 @@ export function GameHud({
 
       {/* === STAGE SELECTOR MODAL === */}
       {stageMenuOpen && (
-        <div className="pointer-events-auto fixed inset-0 z-40 flex items-center justify-center bg-black/72 p-4">
+        <div className="pointer-events-auto fixed inset-0 z-40 flex items-center justify-center bg-black/75 p-4">
           <div className="max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-xl border border-white/14 bg-[#171614] p-6 text-stone-100 shadow-2xl">
             <div className="flex items-center justify-between">
               <h2 className="text-base font-bold text-white">清掃案件を選択</h2>
@@ -794,7 +1000,8 @@ export function GameHud({
                       </span>
                     </div>
                     <p className="mt-1 text-xs text-stone-400">
-                      {s.subtitleJa}（ゴミ {s.totalItems >= 1000 ? `最大${s.totalItems.toLocaleString()}` : s.totalItems.toLocaleString()}個 · G {s.roachCount}匹）
+                      {s.layoutLabelJa} · ゴミ{s.totalItems.toLocaleString()}個
+                      {s.stuffedBagCount > 0 ? ` · ゴミ袋${s.stuffedBagCount}個` : ''} · 探し物{s.valuableCount}個 · G{s.roachCount}匹
                     </p>
                     <div className="mt-2 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px] text-stone-300">
                       {s.activeCategories.map((cat) => (

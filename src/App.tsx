@@ -8,7 +8,7 @@ import {
   mergeStageRecord,
   STAGES,
 } from './game/stages';
-import type { GameHudState, SkillId, StageRecord } from './game/types';
+import type { ActiveSkillId, GameHudState, SkillId, StageRecord } from './game/types';
 
 const INITIAL_HUD: GameHudState = {
   phase: 'title',
@@ -18,6 +18,15 @@ const INITIAL_HUD: GameHudState = {
   totalItems: STAGES[0].totalItems,
   clearedItems: 0,
   remainingItems: STAGES[0].totalItems,
+  stuffedBagsTotal: STAGES[0].stuffedBagCount,
+  stuffedBagsRemaining: STAGES[0].stuffedBagCount,
+  bagOpenProgress: 0,
+  bagOpenLabelJa: null,
+  valuables: [],
+  valuablesRecovered: 0,
+  valuablesTotal: STAGES[0].valuableCount,
+  gameOverReasonJa: null,
+  gameOverItemNameJa: null,
   roachesTotal: STAGES[0].roachCount,
   roachesRemaining: STAGES[0].roachCount,
   headlampOn: false,
@@ -30,6 +39,9 @@ const INITIAL_HUD: GameHudState = {
   heldItems: [],
   activeHandIndex: 0,
   carryCapacity: 2,
+  lastStackedCategory: null,
+  activeSkills: [],
+  hasUnlockableSkill: false,
   lookTarget: null,
   skillPoints: 0,
   skills: { ...DEFAULT_SKILLS },
@@ -39,6 +51,8 @@ const INITIAL_HUD: GameHudState = {
   mistakeCount: 0,
   elapsedSec: 0,
   feedback: null,
+  sortPopup: null,
+  holdThought: null,
   webglError: null,
 };
 
@@ -50,7 +64,6 @@ export default function App() {
   const [hud, setHud] = useState<GameHudState>(INITIAL_HUD);
   const [records, setRecords] = useState<Record<string, StageRecord>>(() => loadSave().records);
   const [muted, setMuted] = useState(false);
-  const [dockCollapsed, setDockCollapsed] = useState(false);
   const [stageMenuOpen, setStageMenuOpen] = useState(false);
   const [skillMenuOpen, setSkillMenuOpen] = useState(false);
   const [clearPanelHidden, setClearPanelHidden] = useState(false);
@@ -75,6 +88,14 @@ export default function App() {
   useEffect(() => {
     engineRef.current?.setUiModalOpen(stageMenuOpen || skillMenuOpen);
   }, [stageMenuOpen, skillMenuOpen]);
+
+  // Close menus cleanly if game over triggers
+  useEffect(() => {
+    if (hud.phase === 'gameover') {
+      setStageMenuOpen(false);
+      setSkillMenuOpen(false);
+    }
+  }, [hud.phase]);
 
   // Save stage best record on clear
   useEffect(() => {
@@ -102,12 +123,10 @@ export default function App() {
     }
   }, [hud.phase, hud.stageId, hud.elapsedSec, hud.correctCount, hud.mistakeCount, hud.maxCombo]);
 
-  // Global shortcuts: H = toggle bottom dock, Tab = toggle skill tree
+  // Global shortcut: Tab = toggle skill tree
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.code === 'KeyH' && !e.metaKey && !e.ctrlKey && !e.altKey) {
-        setDockCollapsed((prev) => !prev);
-      } else if (e.code === 'Tab' && hud.phase !== 'title') {
+      if (e.code === 'Tab' && hud.phase !== 'title' && hud.phase !== 'gameover') {
         e.preventDefault();
         setStageMenuOpen(false);
         setSkillMenuOpen((prev) => {
@@ -166,13 +185,13 @@ export default function App() {
     engineRef.current?.restartStage();
   }, []);
 
-  const handleSelectHand = useCallback((index: number) => {
-    blurActiveElement();
-    engineRef.current?.selectHandSlot(index);
-  }, []);
-
   const handleUnlockSkill = useCallback((skillId: SkillId) => {
     engineRef.current?.unlockSkill(skillId);
+  }, []);
+
+  const handleActivateSkill = useCallback((skillId: ActiveSkillId) => {
+    blurActiveElement();
+    engineRef.current?.activateSkill(skillId);
   }, []);
 
   const handleResetSkills = useCallback(() => {
@@ -192,16 +211,11 @@ export default function App() {
         hud={hud}
         records={records}
         muted={muted}
-        dockCollapsed={dockCollapsed}
         stageMenuOpen={stageMenuOpen}
         skillMenuOpen={skillMenuOpen}
         clearPanelHidden={clearPanelHidden}
         onToggleMute={handleToggleMute}
         onToggleHeadlamp={handleToggleHeadlamp}
-        onToggleDock={() => {
-          blurActiveElement();
-          setDockCollapsed((p) => !p);
-        }}
         onOpenStageMenu={(open) => {
           blurActiveElement();
           setSkillMenuOpen(false);
@@ -219,8 +233,8 @@ export default function App() {
         onStartGame={handleStartGame}
         onSelectStage={handleSelectStage}
         onRestart={handleRestart}
-        onSelectHand={handleSelectHand}
         onUnlockSkill={handleUnlockSkill}
+        onActivateSkill={handleActivateSkill}
         onResetSkills={handleResetSkills}
         onResumePointerLock={handleResumePointerLock}
       />

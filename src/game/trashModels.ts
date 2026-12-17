@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { CATEGORY_META } from './stages';
 import type { TextureLibrary } from './textures';
-import type { TrashCategory, TrashKind } from './types';
+import type { TrashCategory, TrashKind, ValuableKind } from './types';
 
 export interface SortingStationRig {
   group: THREE.Group;
@@ -55,6 +55,8 @@ export interface TrashModelFactory {
   createCategoryRing: (colorNum: number, radius: number) => THREE.Mesh;
   createGokijetMesh: () => GokijetRig;
   createCockroachMesh: () => CockroachRig;
+  createStuffedTrashBagMesh: (variantSeed: number, tightness?: 'loose' | 'tight') => THREE.Group;
+  createValuableMesh: (kind: ValuableKind) => THREE.Group;
   dispose: () => void;
 }
 
@@ -999,7 +1001,7 @@ export function createTrashModelFactory(textures: TextureLibrary): TrashModelFac
   }
 
   // === Shared Category Color-Sense Aura Ring Assets (1 Geometry + 10 Materials for 1,000+ items!) ===
-  const geoSharedCategoryRing = g(new THREE.RingGeometry(0.95, 1.18, 16));
+  const geoSharedCategoryRing = g(new THREE.RingGeometry(0.76, 1.24, 20));
   const categoryRingMats = new Map<TrashCategory, THREE.MeshBasicMaterial>();
   (Object.keys(CATEGORY_META) as TrashCategory[]).forEach((cat) => {
     categoryRingMats.set(
@@ -1008,7 +1010,7 @@ export function createTrashModelFactory(textures: TextureLibrary): TrashModelFac
         new THREE.MeshBasicMaterial({
           color: CATEGORY_META[cat].colorNum,
           transparent: true,
-          opacity: 0.78,
+          opacity: 0.92,
           side: THREE.DoubleSide,
           depthWrite: false,
         }),
@@ -1188,6 +1190,291 @@ export function createTrashModelFactory(textures: TextureLibrary): TrashModelFac
     return { group, bodyGroup, legs, antennaL, antennaR };
   }
 
+  // === Stuffed Tied 45L Garbage Bag (パンパンのゴミ袋 — Hold-Click to Rip Open) ===
+  const geoStuffedMain = g(new THREE.DodecahedronGeometry(0.28, 2));
+  const geoStuffedLump = g(new THREE.DodecahedronGeometry(0.16, 1));
+  const geoStuffedCollar = g(new THREE.CylinderGeometry(0.06, 0.1, 0.09, 10));
+  const geoStuffedEar = g(new THREE.ConeGeometry(0.085, 0.17, 7));
+  const matStuffedBag = m(
+    new THREE.MeshStandardMaterial({
+      map: textures.stuffedBagSkin,
+      color: 0xd6decb,
+      roughness: 0.42,
+      metalness: 0.04,
+      transparent: true,
+      opacity: 0.94,
+    }),
+  );
+  const matStuffedBagAlt = m(
+    new THREE.MeshStandardMaterial({
+      map: textures.stuffedBagSkin,
+      color: 0xbac7cf,
+      roughness: 0.38,
+      metalness: 0.05,
+      transparent: true,
+      opacity: 0.92,
+    }),
+  );
+  const matStuffedBagTight = m(
+    new THREE.MeshStandardMaterial({
+      map: textures.stuffedBagSkin,
+      color: 0x4b545e,
+      roughness: 0.36,
+      metalness: 0.08,
+      transparent: true,
+      opacity: 0.97,
+    }),
+  );
+  const matStuffedTie = m(new THREE.MeshStandardMaterial({ color: 0x3f3a34, roughness: 0.88 }));
+  const matStuffedTightRope = m(new THREE.MeshStandardMaterial({ color: 0xea580c, roughness: 0.72 }));
+
+  const geoTightKnotBand = g(new THREE.TorusGeometry(0.072, 0.02, 7, 14));
+  const geoTightBellyStrap = g(new THREE.TorusGeometry(0.31, 0.014, 6, 18));
+
+  function createStuffedTrashBagMesh(
+    variantSeed: number,
+    tightness: 'loose' | 'tight' = 'loose',
+  ): THREE.Group {
+    const bag = new THREE.Group();
+    const isTight = tightness === 'tight';
+    const mat = isTight
+      ? matStuffedBagTight
+      : variantSeed % 2 === 0
+        ? matStuffedBag
+        : matStuffedBagAlt;
+
+    const belly = new THREE.Mesh(geoStuffedMain, mat);
+    belly.scale.set(isTight ? 1.24 : 1.14, isTight ? 0.98 : 0.9, isTight ? 1.16 : 1.06);
+    belly.position.set(0, isTight ? 0.27 : 0.25, 0);
+    belly.castShadow = true;
+    belly.receiveShadow = true;
+    bag.add(belly);
+
+    // Protruding trash lumps pressing out from inside the overstuffed bag
+    const lump1 = new THREE.Mesh(geoStuffedLump, mat);
+    lump1.scale.set(isTight ? 1.2 : 1.08, 0.88, 0.98);
+    lump1.position.set(0.16, 0.21, 0.13);
+    lump1.rotation.set(0.3, variantSeed * 0.7, 0.2);
+    bag.add(lump1);
+
+    const lump2 = new THREE.Mesh(geoStuffedLump, mat);
+    lump2.scale.set(0.98, 0.92, isTight ? 1.2 : 1.1);
+    lump2.position.set(-0.15, 0.28, -0.1);
+    lump2.rotation.set(-0.25, variantSeed * 1.1, -0.2);
+    bag.add(lump2);
+
+    // Pinched tied neck + twine band
+    const collar = new THREE.Mesh(geoStuffedCollar, mat);
+    collar.position.set(0, isTight ? 0.51 : 0.48, 0);
+    bag.add(collar);
+
+    const knotBand = new THREE.Mesh(
+      isTight ? geoTightKnotBand : g(new THREE.TorusGeometry(0.065, 0.015, 6, 12)),
+      isTight ? matStuffedTightRope : matStuffedTie,
+    );
+    knotBand.rotation.x = Math.PI / 2;
+    knotBand.position.set(0, isTight ? 0.52 : 0.5, 0);
+    bag.add(knotBand);
+
+    if (isTight) {
+      // Double-coiled heavy orange rope & crisscross strap around belly so players instantly spot tight bags
+      const knotBand2 = new THREE.Mesh(geoTightKnotBand, matStuffedTightRope);
+      knotBand2.rotation.set(Math.PI / 2 + 0.18, 0, 0.2);
+      knotBand2.position.set(0, 0.55, 0);
+      bag.add(knotBand2);
+
+      const strapA = new THREE.Mesh(geoTightBellyStrap, matStuffedTightRope);
+      strapA.position.set(0, 0.28, 0);
+      strapA.rotation.y = 0.4;
+      strapA.scale.set(1.06, 0.9, 1.0);
+      bag.add(strapA);
+
+      const strapB = new THREE.Mesh(geoTightBellyStrap, matStuffedTightRope);
+      strapB.position.set(0, 0.28, 0);
+      strapB.rotation.y = 0.4 + Math.PI / 2;
+      strapB.scale.set(1.06, 0.9, 1.0);
+      bag.add(strapB);
+    }
+
+    // Two floppy tied bunny-ear bag handles
+    const earL = new THREE.Mesh(geoStuffedEar, mat);
+    earL.position.set(-0.065, isTight ? 0.62 : 0.59, 0.01);
+    earL.rotation.set(0.12, 0, 0.48);
+    bag.add(earL);
+
+    const earR = new THREE.Mesh(geoStuffedEar, mat);
+    earR.position.set(0.065, isTight ? 0.62 : 0.59, -0.01);
+    earR.rotation.set(-0.1, 0, -0.45);
+    bag.add(earR);
+
+    return bag;
+  }
+
+  // === Room-Owner's 5 Lost Valuables (Weathered / Dirty so they blend into trash!) ===
+  const matDirtyLeather = m(new THREE.MeshStandardMaterial({ color: 0x3b2719, roughness: 0.78, metalness: 0.06 }));
+  const matDirtyGold = m(new THREE.MeshStandardMaterial({ color: 0xb8923a, roughness: 0.38, metalness: 0.78 }));
+  const matCardEdge = m(new THREE.MeshStandardMaterial({ color: 0x3b82f6, roughness: 0.35 }));
+  const matPhotoFrameWood = m(new THREE.MeshStandardMaterial({ color: 0x6b4c32, roughness: 0.76 }));
+  const matSepiaPhoto = m(new THREE.MeshStandardMaterial({ color: 0xd6c39c, roughness: 0.62 }));
+  const matAlbumCloth = m(new THREE.MeshStandardMaterial({ color: 0x5c2c2c, roughness: 0.88 }));
+  const matAlbumPages = m(new THREE.MeshStandardMaterial({ color: 0xd9cfa8, roughness: 0.9 }));
+  const matKeyBrass = m(new THREE.MeshStandardMaterial({ color: 0xc2a24c, roughness: 0.3, metalness: 0.85 }));
+  const matKeySilver = m(new THREE.MeshStandardMaterial({ color: 0xaab4be, roughness: 0.28, metalness: 0.88 }));
+  const matKeyTagRed = m(new THREE.MeshStandardMaterial({ color: 0x992b2b, roughness: 0.65 }));
+  const matPlushDirtyBrown = m(new THREE.MeshStandardMaterial({ color: 0x70563c, roughness: 0.96 }));
+  const matPlushStain = m(new THREE.MeshStandardMaterial({ color: 0x4b3b2a, roughness: 0.98 }));
+  const matPlushSnout = m(new THREE.MeshStandardMaterial({ color: 0xb39a78, roughness: 0.94 }));
+  const matPlushEye = m(new THREE.MeshStandardMaterial({ color: 0x171412, roughness: 0.25 }));
+  const matPlushRibbon = m(new THREE.MeshStandardMaterial({ color: 0x9e3232, roughness: 0.82 }));
+
+  function createValuableMesh(kind: ValuableKind): THREE.Group {
+    const grp = new THREE.Group();
+
+    if (kind === 'wallet') {
+      // Scuffed dark brown bifold leather wallet with brass clasp & peeking card
+      const base = new THREE.Mesh(g(new THREE.BoxGeometry(0.145, 0.032, 0.105)), matDirtyLeather);
+      base.position.y = 0.016;
+      grp.add(base);
+      const foldFlap = new THREE.Mesh(g(new THREE.BoxGeometry(0.142, 0.014, 0.102)), matDirtyLeather);
+      foldFlap.position.set(0, 0.036, -0.002);
+      foldFlap.rotation.x = -0.06;
+      grp.add(foldFlap);
+      const clasp = new THREE.Mesh(g(new THREE.BoxGeometry(0.026, 0.018, 0.024)), matDirtyGold);
+      clasp.position.set(0, 0.032, 0.052);
+      grp.add(clasp);
+      const card = new THREE.Mesh(g(new THREE.BoxGeometry(0.078, 0.004, 0.05)), matCardEdge);
+      card.position.set(0.025, 0.026, -0.036);
+      card.rotation.y = 0.15;
+      grp.add(card);
+    } else if (kind === 'photo') {
+      // Dusty wooden photo frame with sepia snapshot & back prop leg
+      const frame = new THREE.Mesh(g(new THREE.BoxGeometry(0.19, 0.24, 0.022)), matPhotoFrameWood);
+      frame.position.set(0, 0.115, 0);
+      frame.rotation.x = -0.22;
+      grp.add(frame);
+      const pic = new THREE.Mesh(g(new THREE.BoxGeometry(0.145, 0.19, 0.006)), matSepiaPhoto);
+      pic.position.set(0, 0.115, 0.012);
+      pic.rotation.x = -0.22;
+      grp.add(pic);
+      // Simple sepia silhouettes on the photo
+      const silA = new THREE.Mesh(g(new THREE.CylinderGeometry(0.018, 0.026, 0.065, 8)), matPhotoFrameWood);
+      silA.position.set(-0.024, 0.105, 0.017);
+      silA.rotation.x = -0.22;
+      grp.add(silA);
+      const silB = new THREE.Mesh(g(new THREE.CylinderGeometry(0.016, 0.022, 0.058, 8)), matPhotoFrameWood);
+      silB.position.set(0.024, 0.1, 0.017);
+      silB.rotation.x = -0.22;
+      grp.add(silB);
+      const propLeg = new THREE.Mesh(g(new THREE.BoxGeometry(0.03, 0.15, 0.012)), matPhotoFrameWood);
+      propLeg.position.set(0, 0.075, -0.052);
+      propLeg.rotation.x = 0.45;
+      grp.add(propLeg);
+    } else if (kind === 'album') {
+      // Thick cloth-bound dusty family photo album (looks deceptively like an old magazine/book!)
+      const coverBot = new THREE.Mesh(g(new THREE.BoxGeometry(0.26, 0.012, 0.31)), matAlbumCloth);
+      coverBot.position.y = 0.006;
+      grp.add(coverBot);
+      const pages = new THREE.Mesh(g(new THREE.BoxGeometry(0.245, 0.044, 0.292)), matAlbumPages);
+      pages.position.set(0.005, 0.034, 0);
+      grp.add(pages);
+      const coverTop = new THREE.Mesh(g(new THREE.BoxGeometry(0.26, 0.012, 0.31)), matAlbumCloth);
+      coverTop.position.y = 0.062;
+      grp.add(coverTop);
+      const spine = new THREE.Mesh(g(new THREE.BoxGeometry(0.024, 0.068, 0.31)), matAlbumCloth);
+      spine.position.set(-0.124, 0.034, 0);
+      grp.add(spine);
+      // Tarnished gold spine trim stripes & cover emblem
+      const band1 = new THREE.Mesh(g(new THREE.BoxGeometry(0.027, 0.07, 0.014)), matDirtyGold);
+      band1.position.set(-0.124, 0.034, -0.085);
+      grp.add(band1);
+      const band2 = new THREE.Mesh(g(new THREE.BoxGeometry(0.027, 0.07, 0.014)), matDirtyGold);
+      band2.position.set(-0.124, 0.034, 0.085);
+      grp.add(band2);
+      const plaque = new THREE.Mesh(g(new THREE.BoxGeometry(0.095, 0.004, 0.065)), matDirtyGold);
+      plaque.position.set(0.015, 0.069, -0.03);
+      grp.add(plaque);
+    } else if (kind === 'keys') {
+      // Keychain ring + 3 metal house/bike keys + worn red keychain tag
+      const ring = new THREE.Mesh(g(new THREE.TorusGeometry(0.024, 0.004, 8, 16)), matKeySilver);
+      ring.rotation.x = Math.PI / 2;
+      ring.position.set(0, 0.012, 0);
+      grp.add(ring);
+
+      const keyAngles = [-0.45, 0.15, 0.85];
+      keyAngles.forEach((ang, idx) => {
+        const keyGrp = new THREE.Group();
+        const mat = idx === 1 ? matKeySilver : matKeyBrass;
+        const bow = new THREE.Mesh(g(new THREE.CylinderGeometry(0.016, 0.016, 0.005, 10)), mat);
+        bow.position.set(0.032, 0.008, 0);
+        keyGrp.add(bow);
+        const blade = new THREE.Mesh(g(new THREE.BoxGeometry(0.056, 0.004, 0.012)), mat);
+        blade.position.set(0.072, 0.008, 0);
+        keyGrp.add(blade);
+        keyGrp.rotation.y = ang;
+        grp.add(keyGrp);
+      });
+
+      const fob = new THREE.Mesh(g(new THREE.BoxGeometry(0.068, 0.012, 0.034)), matKeyTagRed);
+      fob.position.set(-0.052, 0.01, 0.018);
+      fob.rotation.y = -0.35;
+      grp.add(fob);
+    } else {
+      // Dirty, scuffed treasured teddy bear plushie (looks almost like cloth trash at a glance!)
+      const torso = new THREE.Mesh(g(new THREE.SphereGeometry(0.088, 12, 10)), matPlushDirtyBrown);
+      torso.scale.set(0.95, 1.15, 0.85);
+      torso.position.set(0, 0.105, 0);
+      grp.add(torso);
+
+      const mudPatch = new THREE.Mesh(g(new THREE.SphereGeometry(0.055, 8, 8)), matPlushStain);
+      mudPatch.scale.set(1.1, 0.8, 0.5);
+      mudPatch.position.set(0.035, 0.09, 0.055);
+      grp.add(mudPatch);
+
+      const head = new THREE.Mesh(g(new THREE.SphereGeometry(0.074, 12, 10)), matPlushDirtyBrown);
+      head.position.set(0, 0.228, 0.008);
+      grp.add(head);
+
+      const earL = new THREE.Mesh(g(new THREE.SphereGeometry(0.026, 8, 8)), matPlushDirtyBrown);
+      earL.position.set(-0.056, 0.282, 0);
+      grp.add(earL);
+      const earR = new THREE.Mesh(g(new THREE.SphereGeometry(0.026, 8, 8)), matPlushStain);
+      earR.position.set(0.056, 0.28, 0);
+      grp.add(earR);
+
+      const snout = new THREE.Mesh(g(new THREE.SphereGeometry(0.026, 8, 8)), matPlushSnout);
+      snout.scale.set(1.1, 0.85, 0.9);
+      snout.position.set(0, 0.214, 0.068);
+      grp.add(snout);
+
+      const eyeL = new THREE.Mesh(g(new THREE.SphereGeometry(0.009, 8, 8)), matPlushEye);
+      eyeL.position.set(-0.024, 0.242, 0.066);
+      grp.add(eyeL);
+      const eyeR = new THREE.Mesh(g(new THREE.SphereGeometry(0.009, 8, 8)), matPlushEye);
+      eyeR.position.set(0.026, 0.236, 0.066);
+      grp.add(eyeR);
+
+      const ribbon = new THREE.Mesh(g(new THREE.TorusGeometry(0.054, 0.012, 6, 12)), matPlushRibbon);
+      ribbon.rotation.x = Math.PI / 2;
+      ribbon.position.set(0, 0.168, 0.005);
+      grp.add(ribbon);
+
+      for (const side of [-1, 1]) {
+        const arm = new THREE.Mesh(g(new THREE.CapsuleGeometry(0.024, 0.062, 4, 8)), matPlushDirtyBrown);
+        arm.position.set(side * 0.088, 0.125, 0.02);
+        arm.rotation.z = side * 0.65;
+        grp.add(arm);
+
+        const leg = new THREE.Mesh(g(new THREE.CapsuleGeometry(0.028, 0.056, 4, 8)), matPlushDirtyBrown);
+        leg.position.set(side * 0.052, 0.036, 0.048);
+        leg.rotation.x = Math.PI / 2.2;
+        grp.add(leg);
+      }
+    }
+
+    enableShadows(grp);
+    return grp;
+  }
+
   return {
     createTrashMesh,
     getTrashPrototype,
@@ -1199,6 +1486,8 @@ export function createTrashModelFactory(textures: TextureLibrary): TrashModelFac
     createCategoryRing,
     createGokijetMesh,
     createCockroachMesh,
+    createStuffedTrashBagMesh,
+    createValuableMesh,
     dispose: () => {
       disposableGeos.forEach((geo) => geo.dispose());
       disposableMats.forEach((mat) => mat.dispose());

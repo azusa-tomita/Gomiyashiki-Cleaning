@@ -2,26 +2,38 @@ import * as THREE from 'three';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import {
   createApartmentDiorama,
-  DOORWAY_LINTEL_Y,
-  ROOM_BOUNDS,
-  ROOM_CEILING_Y,
   type ApartmentScene,
+  type InteractiveInteriorDoor,
 } from './apartment';
 import { SoundEngine } from './audio';
 import {
+  ACTIVE_SKILL_ORDER,
+  ACTIVE_SKILL_SPECS,
+  ALL_VALUABLE_KINDS,
   BAG_VOLUME_CAPACITY,
   CATEGORY_META,
+  DEFAULT_SKILLS,
   getCarryCapacity,
+  getColorSenseActiveTier,
   getInteractReach,
+  getMagnetMaxPullCount,
+  getMagnetPullRadius,
+  getMagnetPullSpeed,
   getMoveSpeed,
+  hasAnyUnlockableSkill,
   loadSave,
   persistSave,
   resolveEffectiveCategory,
   SKILL_DEFINITIONS,
   STAGES,
   TRASH_DEFINITIONS,
+  VALUABLE_DEFINITIONS,
 } from './stages';
-import { createTextureLibrary, type TextureLibrary } from './textures';
+import {
+  createDoorNoticeTexture,
+  createTextureLibrary,
+  type TextureLibrary,
+} from './textures';
 import {
   createTrashModelFactory,
   type CockroachRig,
@@ -31,21 +43,86 @@ import {
   type TrashPrototype,
 } from './trashModels';
 import type {
+  ActiveSkillId,
+  ActiveSkillRuntimeHud,
   FeedbackToast,
   GameHudState,
   GamePhase,
   HeldItemHud,
+  HoldThoughtHud,
   LookTargetHud,
   PersistentSave,
   SkillId,
   SkillLevels,
+  SortPopupHud,
   StageConfig,
   TrashCategory,
   TrashDefinition,
   TrashKind,
+  ValuableDefinition,
+  ValuableKind,
+  ValuableStatusHud,
+  WeatherMode,
 } from './types';
 
-type ItemState = 'pile' | 'holding' | 'in_hand' | 'flying_in' | 'bouncing_back' | 'sorted';
+type ItemState =
+  | 'inside_bag'
+  | 'pile'
+  | 'holding'
+  | 'in_hand'
+  | 'thrown'
+  | 'flying_in'
+  | 'bouncing_back'
+  | 'magnet_pulling'
+  | 'sorted';
+
+interface StuffedBagInstance {
+  id: number;
+  mesh: THREE.Group;
+  hitMeshes: THREE.Object3D[];
+  pos: THREE.Vector3;
+  baseRotY: number;
+  radius: number;
+  height: number;
+  tightness: 'loose' | 'tight';
+  openDurationSec: number;
+  opened: boolean;
+  containedItems: TrashInstance[];
+}
+
+type ValuableState =
+  | 'world'
+  | 'holding'
+  | 'in_hand'
+  | 'thrown'
+  | 'flying_to_box'
+  | 'flying_to_bin'
+  | 'recovered'
+  | 'trashed';
+
+interface ValuableInstance {
+  id: number;
+  def: ValuableDefinition;
+  mesh: THREE.Group;
+  hitMeshes: THREE.Object3D[];
+  state: ValuableState;
+  pos: THREE.Vector3;
+  vel: THREE.Vector3;
+  baseRotY: number;
+  flyStart: THREE.Vector3;
+  flyEnd: THREE.Vector3;
+  flyProgress: number;
+  flyDuration: number;
+}
+
+type CarriedEntry =
+  | { entryType: 'trash'; item: TrashInstance }
+  | { entryType: 'valuable'; item: ValuableInstance };
+
+interface ActiveSkillTimer {
+  activeRem: number;
+  cooldownRem: number;
+}
 
 interface TrashInstancedBatch {
   proto: TrashPrototype;
@@ -89,6 +166,7 @@ interface TrashInstance {
   flyProgress: number;
   flyDuration: number;
   flyTargetBin: TrashCategory | null;
+  flyCreditBin: TrashCategory | null;
   flyIsCorrect: boolean;
   scaleCurrent: number;
 }
@@ -176,7 +254,8 @@ export class CleaningGameEngine {
   private renderer!: THREE.WebGLRenderer;
   private scene!: THREE.Scene;
   private camera!: THREE.PerspectiveCamera;
-  private clock = new THREE.Clock();
+  private loopStartMs = 0;
+  private lastFrameMs = 0;
 
   private textures!: TextureLibrary;
   private apartment!: ApartmentScene;
@@ -186,6 +265,7 @@ export class CleaningGameEngine {
   private keyLight!: THREE.DirectionalLight;
   private windowSpillLight!: THREE.PointLight;
   private doorSpillLight!: THREE.PointLight;
+  private doorSpillMaxIntensity = 0.45;
   private corridorLight!: THREE.PointLight;
   private hemiLight!: THREE.HemisphereLight;
   private headlampSpot!: THREE.SpotLight;
@@ -193,10 +273,17 @@ export class CleaningGameEngine {
   private headlampTarget = new THREE.Object3D();
   private headlampOn = false;
 
+  // Outdoor 3D rain streaks for rain / heavy_rain stages
+  private rainLines!: THREE.LineSegments;
+  private rainPositions!: Float32Array;
+  private rainMat!: THREE.LineBasicMaterial;
+  private readonly rainDropCount = 420;
+
   // First-person camera hands rig
   private handsRoot = new THREE.Group();
   private leftHandMesh!: THREE.Group;
   private rightHandMesh!: THREE.Group;
+  private handColorRings: THREE.Mesh[] = [];
 
   // Dynamic outdoor stations per stage
   private stations = new Map<TrashCategory, SortingStationRig>();
@@ -206,7 +293,7 @@ export class CleaningGameEngine {
   private binSealedCount = new Map<TrashCategory, number>();
   private totalBagsSealed = 0;
 
-  // GPU-Instanced Trash, 2D Spatial Hash Grid, Gokijet, Cockroaches & effects
+  // GPU-Instanced Trash, Stuffed Bags, Room-Owner Lost Valuables, 2D Spatial Grid, Gokijet, Cockroaches
   private trashItems: TrashInstance[] = [];
   private trashBatches = new Map<string, TrashInstancedBatch>();
   private ringBatches = new Map<TrashCategory, THREE.InstancedMesh>();
@@ -214,6 +301,18 @@ export class CleaningGameEngine {
   private spatialGrid = new Map<number, TrashInstance[]>();
   private spatialQueryStamp = 0;
   private actualTotalItems = STAGES[0].totalItems;
+
+  private stuffedBags: StuffedBagInstance[] = [];
+  private stuffedBagHitMeshes: THREE.Object3D[] = [];
+  private openingBag: StuffedBagInstance | null = null;
+  private bagOpenProgress = 0;
+  private bagRustleAcc = 0;
+
+  private valuables: ValuableInstance[] = [];
+  private valuableHitMeshes: THREE.Object3D[] = [];
+  private gameOverReasonJa: string | null = null;
+  private gameOverItemNameJa: string | null = null;
+
   private gokijet!: GokijetRig;
   private gokijetMeshes: THREE.Object3D[] = [];
   private gokijetPos = new THREE.Vector3(-1.12, 0.34, 3.28);
@@ -246,16 +345,25 @@ export class CleaningGameEngine {
   private doorOpenProgress = 0;
   private doorRevealedOnce = false;
   private lookedDoor = false;
+  private lookedInteriorDoor: InteractiveInteriorDoor | null = null;
 
-  // Active LMB-Hold + RMB-Stack + Spray state
+  // Active LMB-Hold + RMB-Stack + Spray + Keepsake state
   private holdingTrash: TrashInstance | null = null;
+  private holdingValuable: ValuableInstance | null = null;
   private holdingGokijet = false;
   private isSpraying = false;
   private sprayEmitAcc = 0;
   private spraySoundAcc = 0;
-  private heldItems: TrashInstance[] = [];
+  private heldItems: CarriedEntry[] = [];
   private activeHandIndex = 0;
+  private lastStackedCategory: TrashCategory | null = null;
+  private magnetTargetCategory: TrashCategory | null = null;
+  private magnetScanAcc = 0;
+
   private lookedTrash: TrashInstance | null = null;
+  private lookedStuffedBag: StuffedBagInstance | null = null;
+  private lookedValuable: ValuableInstance | null = null;
+  private lookedKeepsakeBox = false;
   private lookedBin: TrashCategory | null = null;
   private lookedGokijet = false;
   private lookedRoach: RoachInstance | null = null;
@@ -263,10 +371,15 @@ export class CleaningGameEngine {
   private lastHudEmitMs = 0;
   private lastGrimeMs = 0;
 
-  // Persistent progression & skills
+  // Persistent progression & active skill runtime timers
   private saveData: PersistentSave;
   private skillPoints = 0;
   private skills: SkillLevels;
+  private skillTimers: Record<ActiveSkillId, ActiveSkillTimer> = {
+    colorSense: { activeRem: 0, cooldownRem: 0 },
+    magnet: { activeRem: 0, cooldownRem: 0 },
+    autoSort: { activeRem: 0, cooldownRem: 0 },
+  };
 
   // Stage run state
   private phase: GamePhase = 'title';
@@ -280,6 +393,11 @@ export class CleaningGameEngine {
   private feedbackCounter = 0;
   private feedback: FeedbackToast | null = null;
   private feedbackTimer = 0;
+  private sortPopupCounter = 0;
+  private sortPopup: SortPopupHud | null = null;
+  private sortPopupTimer = 0;
+  private holdIdleSec = 0;
+  private holdThought: HoldThoughtHud | null = null;
 
   // Zero-GC scratch helpers
   private raycaster = new THREE.Raycaster();
@@ -340,7 +458,7 @@ export class CleaningGameEngine {
     );
     this.renderer.setSize(width, height);
     this.renderer.shadowMap.enabled = !this.isSoftwareGl;
-    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.renderer.shadowMap.type = THREE.PCFShadowMap;
 
     this.renderer.domElement.style.display = 'block';
     this.renderer.domElement.style.width = '100%';
@@ -385,7 +503,7 @@ export class CleaningGameEngine {
     this.keyLight.shadow.mapSize.height = 2048;
     this.keyLight.shadow.camera.near = 1;
     this.keyLight.shadow.camera.far = 20;
-    const d = 5.5;
+    const d = 6.8;
     this.keyLight.shadow.camera.left = -d;
     this.keyLight.shadow.camera.right = d;
     this.keyLight.shadow.camera.top = d;
@@ -412,7 +530,7 @@ export class CleaningGameEngine {
 
   private initSceneObjects() {
     this.textures = createTextureLibrary(this.renderer.capabilities.getMaxAnisotropy());
-    this.apartment = createApartmentDiorama(this.textures);
+    this.apartment = createApartmentDiorama(this.textures, STAGES[0].layoutId);
     this.scene.add(this.apartment.group);
 
     this.factory = createTrashModelFactory(this.textures);
@@ -438,6 +556,24 @@ export class CleaningGameEngine {
     this.rightHandMesh.rotation.set(0.24, -0.2, 0.14);
     this.handsRoot.add(this.rightHandMesh);
     this.camera.add(this.handsRoot);
+
+    // Pre-allocated camera-space category rings for Color Sense on held & stacked items
+    const handRingGeo = this.factory.getCategoryRingGeometry();
+    for (let i = 0; i < 6; i++) {
+      const hrMat = new THREE.MeshBasicMaterial({
+        color: 0xffffff,
+        transparent: true,
+        opacity: 0.9,
+        side: THREE.DoubleSide,
+        depthTest: false,
+        depthWrite: false,
+      });
+      const hrMesh = new THREE.Mesh(handRingGeo, hrMat);
+      hrMesh.visible = false;
+      hrMesh.renderOrder = 6;
+      this.handsRoot.add(hrMesh);
+      this.handColorRings.push(hrMesh);
+    }
 
     // Target highlight halo
     const haloGeo = new THREE.RingGeometry(0.15, 0.21, 24);
@@ -491,9 +627,119 @@ export class CleaningGameEngine {
       });
     }
 
+    // Outdoor 3D rain streak system (balcony window + exterior corridor)
+    this.initRainSystem();
+
     if (!this.isSoftwareGl) {
       this.renderer.compile(this.scene, this.camera);
     }
+  }
+
+  private initRainSystem() {
+    this.rainPositions = new Float32Array(this.rainDropCount * 6);
+    for (let i = 0; i < this.rainDropCount; i++) {
+      this.resetRainDrop(i, true);
+    }
+    const rainGeo = new THREE.BufferGeometry();
+    rainGeo.setAttribute('position', new THREE.BufferAttribute(this.rainPositions, 3));
+    this.rainMat = new THREE.LineBasicMaterial({
+      color: 0xaec6dc,
+      transparent: true,
+      opacity: 0.4,
+      depthWrite: false,
+    });
+    this.rainLines = new THREE.LineSegments(rainGeo, this.rainMat);
+    this.rainLines.visible = false;
+    this.rainLines.frustumCulled = false;
+    this.scene.add(this.rainLines);
+  }
+
+  private resetRainDrop(index: number, randomY: boolean) {
+    const isBack = index < this.rainDropCount * 0.45;
+    const x = isBack ? -4.2 + Math.random() * 8.4 : -5.6 + Math.random() * 11.2;
+    const z = isBack ? -4.8 + Math.random() * 1.75 : 6.32 + Math.random() * 2.15;
+    const y = randomY ? Math.random() * 4.8 : 4.2 + Math.random() * 1.4;
+    const streakLen = 0.28 + Math.random() * 0.16;
+    const slantX = 0.04;
+    const base = index * 6;
+    this.rainPositions[base] = x;
+    this.rainPositions[base + 1] = y;
+    this.rainPositions[base + 2] = z;
+    this.rainPositions[base + 3] = x + slantX;
+    this.rainPositions[base + 4] = y - streakLen;
+    this.rainPositions[base + 5] = z;
+  }
+
+  private applyWeatherLighting(weather: WeatherMode) {
+    if (weather === 'heavy_rain') {
+      this.scene.background = new THREE.Color(0x131922);
+      this.scene.fog = new THREE.FogExp2(0x090c11, 0.068);
+      this.scene.environmentIntensity = 0.025;
+      this.hemiLight.color.setHex(0x4c5d75);
+      this.hemiLight.groundColor.setHex(0x0c0b0a);
+      this.hemiLight.intensity = 0.035;
+      this.keyLight.color.setHex(0x6d829e);
+      this.keyLight.intensity = 0.045;
+      this.windowSpillLight.color.setHex(0x526b88);
+      this.windowSpillLight.intensity = 0.09;
+      this.doorSpillLight.color.setHex(0x5d7694);
+      this.doorSpillMaxIntensity = 0.15;
+      this.corridorLight.color.setHex(0x88a2bd);
+      this.corridorLight.intensity = 0.45;
+      this.rainLines.visible = true;
+      this.rainMat.opacity = 0.52;
+    } else if (weather === 'rain') {
+      this.scene.background = new THREE.Color(0x212a36);
+      this.scene.fog = new THREE.FogExp2(0x0d1117, 0.056);
+      this.scene.environmentIntensity = 0.04;
+      this.hemiLight.color.setHex(0x647892);
+      this.hemiLight.groundColor.setHex(0x11100e);
+      this.hemiLight.intensity = 0.05;
+      this.keyLight.color.setHex(0x889cb8);
+      this.keyLight.intensity = 0.09;
+      this.windowSpillLight.color.setHex(0x6e89a8);
+      this.windowSpillLight.intensity = 0.14;
+      this.doorSpillLight.color.setHex(0x7590ad);
+      this.doorSpillMaxIntensity = 0.22;
+      this.corridorLight.color.setHex(0x9fb8d1);
+      this.corridorLight.intensity = 0.58;
+      this.rainLines.visible = true;
+      this.rainMat.opacity = 0.36;
+    } else if (weather === 'overcast') {
+      this.scene.background = new THREE.Color(0x3a4350);
+      this.scene.fog = new THREE.FogExp2(0x12151a, 0.044);
+      this.scene.environmentIntensity = 0.065;
+      this.hemiLight.color.setHex(0x7d8ea6);
+      this.hemiLight.groundColor.setHex(0x171512);
+      this.hemiLight.intensity = 0.075;
+      this.keyLight.color.setHex(0xa8b6c7);
+      this.keyLight.intensity = 0.18;
+      this.windowSpillLight.color.setHex(0x90a8c2);
+      this.windowSpillLight.intensity = 0.24;
+      this.doorSpillLight.color.setHex(0x96adc4);
+      this.doorSpillMaxIntensity = 0.3;
+      this.corridorLight.color.setHex(0xbcd0e3);
+      this.corridorLight.intensity = 0.78;
+      this.rainLines.visible = false;
+    } else {
+      // dim_day (Stage 1): still noticeably dim interior so headlamp is useful in corners
+      this.scene.background = new THREE.Color(0x738599);
+      this.scene.fog = new THREE.FogExp2(0x15171a, 0.032);
+      this.scene.environmentIntensity = 0.12;
+      this.hemiLight.color.setHex(0x9ab0c7);
+      this.hemiLight.groundColor.setHex(0x1c1814);
+      this.hemiLight.intensity = 0.13;
+      this.keyLight.color.setHex(0xe3d8c5);
+      this.keyLight.intensity = 0.48;
+      this.windowSpillLight.color.setHex(0xb8cde0);
+      this.windowSpillLight.intensity = 0.5;
+      this.doorSpillLight.color.setHex(0xc2d4e6);
+      this.doorSpillMaxIntensity = 0.46;
+      this.corridorLight.color.setHex(0xd4e2f0);
+      this.corridorLight.intensity = 1.12;
+      this.rainLines.visible = false;
+    }
+    this.apartment.setWeatherVisuals(weather);
   }
 
   private clearTrashBatches() {
@@ -526,13 +772,50 @@ export class CleaningGameEngine {
     this.stage = found;
     this.phase = nextPhase;
 
-    // Clear previous GPU-instanced trash batches, spatial grid, stations, roaches, and sealed bags
+    // Rebuild apartment layout if switching between 1R / Loft / Bath-Toilet / Oshiire layouts
+    if (this.apartment.layoutId !== found.layoutId) {
+      this.scene.remove(this.apartment.group);
+      this.apartment.dispose();
+      this.apartment = createApartmentDiorama(this.textures, found.layoutId);
+      this.scene.add(this.apartment.group);
+    } else {
+      // Clear recovered valuables from keepsake box slot root & reset interior doors
+      while (this.apartment.keepsakeBoxSlotRoot.children.length > 0) {
+        this.apartment.keepsakeBoxSlotRoot.remove(this.apartment.keepsakeBoxSlotRoot.children[0]);
+      }
+      for (const idoor of this.apartment.interiorDoors) {
+        idoor.open = false;
+        idoor.progress = 0;
+        idoor.applyProgress(0);
+      }
+    }
+
+    // Clear previous GPU-instanced trash batches, stuffed bags, valuables, spatial grid, stations, roaches
     this.clearTrashBatches();
     this.holdingTrash = null;
+    this.holdingValuable = null;
     this.holdingGokijet = false;
     this.isSpraying = false;
     this.heldItems = [];
     this.activeHandIndex = 0;
+    this.lastStackedCategory = null;
+    this.magnetTargetCategory = null;
+    this.gameOverReasonJa = null;
+    this.gameOverItemNameJa = null;
+
+    for (const sb of this.stuffedBags) {
+      this.scene.remove(sb.mesh);
+    }
+    this.stuffedBags = [];
+    this.stuffedBagHitMeshes = [];
+    this.openingBag = null;
+    this.bagOpenProgress = 0;
+
+    for (const v of this.valuables) {
+      if (v.mesh.parent) v.mesh.parent.remove(v.mesh);
+    }
+    this.valuables = [];
+    this.valuableHitMeshes = [];
 
     for (const r of this.roaches) {
       this.scene.remove(r.rig.group);
@@ -557,6 +840,12 @@ export class CleaningGameEngine {
     this.sealedBags = [];
     this.sealedBagFlights = [];
 
+    // Reset active skill timers ready for fresh stage
+    for (const sk of ACTIVE_SKILL_ORDER) {
+      this.skillTimers[sk].activeRem = 0;
+      this.skillTimers[sk].cooldownRem = 0;
+    }
+
     // Reset outdoor Gokijet onto cleaner's crate right outside the doorway
     this.scene.add(this.gokijet.group);
     this.gokijetPos.set(-1.12, 0.34, 3.28);
@@ -572,23 +861,32 @@ export class CleaningGameEngine {
     this.mistakeCount = 0;
     this.elapsedSec = 0;
     this.lookedTrash = null;
+    this.lookedStuffedBag = null;
+    this.lookedValuable = null;
+    this.lookedKeepsakeBox = false;
     this.lookedBin = null;
     this.lookedGokijet = false;
     this.lookedRoach = null;
     this.lookedDoor = false;
+    this.lookedInteriorDoor = null;
     this.feedback = null;
     this.feedbackTimer = 0;
+    this.sortPopup = null;
+    this.sortPopupTimer = 0;
+    this.holdIdleSec = 0;
+    this.holdThought = null;
     this.hoverHalo.visible = false;
     this.headlampOn = false;
     this.headlampSpot.intensity = 0;
     this.headlampFill.intensity = 0;
 
-    // Reset entrance door to CLOSED so opening it dramatically reveals the towering trash wall!
+    // Reset entrance door to CLOSED so player reads the owner's lost-item notice before opening!
     this.doorOpen = false;
     this.doorOpenProgress = 0;
     this.doorRevealedOnce = false;
     this.apartment.setDoorOpenProgress(0);
-    this.doorSpillLight.intensity = 0.08;
+    this.applyWeatherLighting(found.weather);
+    this.doorSpillLight.intensity = 0.04;
 
     // Spawn player outside in front of the closed entrance door
     this.playerFeetY = 0;
@@ -602,6 +900,7 @@ export class CleaningGameEngine {
     this.apartment.updateDustLevel(found.dustOpacity);
     this.spawnOutdoorSortingBins(found.activeCategories);
     this.spawnPackedTrashPile(found);
+    this.spawnValuablesAndDoorNotice(found);
     this.spawnCockroaches(found);
     this.applyColorSenseVisuals();
     this.emitHud();
@@ -627,7 +926,7 @@ export class CleaningGameEngine {
     this.pushFeedback(
       'info',
       'まずは玄関ドアをクリック（またはEキー）で開けよう！',
-      '部屋は真っ暗です · Shiftでヘッドランプ点灯 / 左長押しでホールド',
+      'Rキーでライト点灯 · 左クリックでホールド＆スタック / 右クリックで投げる',
     );
     this.emitHud();
   }
@@ -670,6 +969,118 @@ export class CleaningGameEngine {
     this.emitHud();
   }
 
+  public activateSkill(skillId: ActiveSkillId): boolean {
+    if (this.phase !== 'playing') return false;
+    const lv = this.skills[skillId];
+    const def = SKILL_DEFINITIONS.find((s) => s.id === skillId);
+    if (!def || lv <= 0) {
+      this.pushFeedback(
+        'info',
+        `${def?.nameJa ?? 'スキル'} は未解放です`,
+        'Tabキーのスキル画面からSPを使って解放できます',
+      );
+      this.emitHud();
+      return false;
+    }
+
+    const timer = this.skillTimers[skillId];
+    if (timer.activeRem > 0) return false;
+    if (timer.cooldownRem > 0) {
+      this.sound.playWrong();
+      this.pushFeedback(
+        'info',
+        `${def.nameJa} チャージ中（残り ${Math.ceil(timer.cooldownRem)}秒）`,
+      );
+      this.emitHud();
+      return false;
+    }
+
+    if (skillId === 'magnet') {
+      const targetCat = this.resolveMagnetTargetCategory(true);
+      if (!targetCat) {
+        this.sound.playWrong();
+        this.pushFeedback(
+          'info',
+          '吸い寄せられるゴミが周囲にありません',
+          'ゴミ袋を開封するか、残りのゴミに近づいてから発動しよう！',
+        );
+        this.emitHud();
+        return false;
+      }
+      this.magnetTargetCategory = targetCat;
+    }
+
+    const spec = ACTIVE_SKILL_SPECS[skillId][lv];
+    timer.activeRem = spec.durationSec;
+    timer.cooldownRem = 0;
+    this.sound.playSkillActivate();
+    this.applyColorSenseVisuals();
+
+    if (skillId === 'magnet' && this.magnetTargetCategory) {
+      const meta = CATEGORY_META[this.magnetTargetCategory];
+      const pullRadius = getMagnetPullRadius(this.skills);
+      const maxPull = getMagnetMaxPullCount(this.skills);
+      this.pushFeedback(
+        'bag_full',
+        `すいとり吸引発動！周囲${pullRadius.toFixed(1)}mの「${meta.nameJa}」を吸着中`,
+        `同時${maxPull}個 · ${spec.durationSec}秒 · 探し物は自動で保護されます`,
+      );
+    } else if (skillId === 'autoSort') {
+      this.pushFeedback(
+        'bag_full',
+        `自動仕分け発動！（${spec.durationSec}秒）`,
+        'どのゴミ箱に投げても正しい分別へ自動振り分け！（※探し物はNG）',
+      );
+    } else {
+      this.pushFeedback(
+        'bag_full',
+        `スキル発動：${def.nameJa}（${spec.durationSec}秒）`,
+        `${spec.powerLabel} · 終了後チャージ ${spec.cooldownSec}秒`,
+      );
+    }
+    this.emitHud();
+    return true;
+  }
+
+  /**
+   * Resolve Magnet target category priority:
+   * 1. Currently held trash item
+   * 2. Front-most stacked item (next item to be emitted on bin click / RMB)
+   * 3. Nearest pile trash item to the player (when allowNearestFallback is true)
+   */
+  private resolveMagnetTargetCategory(allowNearestFallback: boolean): TrashCategory | null {
+    if (this.holdingTrash) {
+      return this.holdingTrash.effectiveCategory;
+    }
+    if (this.heldItems.length > 0) {
+      const frontIdx = Math.min(this.activeHandIndex, this.heldItems.length - 1);
+      const frontEntry = this.heldItems[frontIdx];
+      if (frontEntry && frontEntry.entryType === 'trash') {
+        return frontEntry.item.effectiveCategory;
+      }
+    }
+    if (!allowNearestFallback) return null;
+
+    let nearest: TrashInstance | null = null;
+    let bestDistSq = Infinity;
+    const refX = this.playerPos.x;
+    const refY = this.playerFeetY + 0.6;
+    const refZ = this.playerPos.z;
+    for (let i = 0; i < this.trashItems.length; i++) {
+      const it = this.trashItems[i];
+      if (it.state !== 'pile') continue;
+      const dx = it.pos.x - refX;
+      const dy = it.pos.y - refY;
+      const dz = it.pos.z - refZ;
+      const dSq = dx * dx + dy * dy + dz * dz;
+      if (dSq < bestDistSq) {
+        bestDistSq = dSq;
+        nearest = it;
+      }
+    }
+    return nearest ? nearest.effectiveCategory : null;
+  }
+
   public unlockSkill(skillId: SkillId): boolean {
     const def = SKILL_DEFINITIONS.find((s) => s.id === skillId);
     if (!def) return false;
@@ -702,13 +1113,11 @@ export class CleaningGameEngine {
 
   public resetSkillsAndPoints() {
     this.skillPoints = 0;
-    this.skills = {
-      capacity: 0,
-      speed: 0,
-      colorSense: 0,
-      reach: 0,
-      spBonus: 0,
-    };
+    this.skills = { ...DEFAULT_SKILLS };
+    for (const sk of ACTIVE_SKILL_ORDER) {
+      this.skillTimers[sk].activeRem = 0;
+      this.skillTimers[sk].cooldownRem = 0;
+    }
     this.saveData = {
       ...this.saveData,
       skillPoints: 0,
@@ -853,8 +1262,9 @@ export class CleaningGameEngine {
     }
 
     if (ringMesh) {
-      const ringR = Math.max(Math.max(item.halfW, item.halfD) * 0.96, 0.12);
-      this._vecB.set(item.pos.x + item.centerOffsetX, item.pos.y + 0.015, item.pos.z + item.centerOffsetZ);
+      const ringR = Math.max(Math.max(item.halfW, item.halfD) * 1.12, 0.14);
+      const ringY = item.pos.y + Math.min(item.exactHeight * 0.42, 0.08) + 0.025;
+      this._vecB.set(item.pos.x + item.centerOffsetX, ringY, item.pos.z + item.centerOffsetZ);
       this._scaleVec.set(ringR, ringR, ringR);
       this._matRing.compose(this._vecB, this._ringQuat, this._scaleVec);
       ringMesh.setMatrixAt(item.ringIndex, this._matRing);
@@ -921,11 +1331,25 @@ export class CleaningGameEngine {
     };
   }
 
-  // === Packed Floor-to-Ceiling 1R Trash Pile Spawner (Supports 1,200+ Items via InstancedMesh + Spatial Grid!) ===
+  // === Multi-Room Floor-to-Ceiling Trash + Stuffed Bags Spawner (1,200+ Instanced Items!) ===
   private spawnPackedTrashPile(stage: StageConfig) {
     const seedNum = stage.id.split('').reduce((acc, ch) => acc * 31 + ch.charCodeAt(0), 2026);
     const rand = seededRandom(seedNum);
     const isExtreme = stage.totalItems >= 500;
+    // Two types of stuffed bags: loose (7-8 items, quick open) and tight (12-14 items, slow open)
+    const bagPlan: Array<{ tightness: 'loose' | 'tight'; count: number; openSec: number }> = [];
+    let bagItemsQuota = 0;
+    for (let b = 0; b < stage.stuffedBagCount; b++) {
+      const isTight = b % 2 === 1;
+      const count = isTight ? 12 + (b % 3) : 7 + (b % 2);
+      bagPlan.push({
+        tightness: isTight ? 'tight' : 'loose',
+        count,
+        openSec: isTight ? 3.5 : 1.55,
+      });
+      bagItemsQuota += count;
+    }
+    const looseQuota = Math.max(36, stage.totalItems);
 
     // Build balanced pool covering all active categories
     const allKinds = Object.keys(TRASH_DEFINITIONS) as TrashKind[];
@@ -936,202 +1360,97 @@ export class CleaningGameEngine {
       byEffective.get(eff)?.push(kind);
     }
 
-    const kinds: TrashKind[] = [];
-    for (let i = 0; i < stage.totalItems; i++) {
-      const targetCat = stage.activeCategories[i % stage.activeCategories.length];
-      const candidates = byEffective.get(targetCat);
-      if (candidates && candidates.length > 0) {
-        kinds.push(candidates[Math.floor(rand() * candidates.length)]);
-      } else {
-        kinds.push(allKinds[i % allKinds.length]);
+    const pickBalancedKinds = (count: number): TrashKind[] => {
+      const out: TrashKind[] = [];
+      for (let i = 0; i < count; i++) {
+        const targetCat = stage.activeCategories[i % stage.activeCategories.length];
+        const candidates = byEffective.get(targetCat);
+        if (candidates && candidates.length > 0) {
+          out.push(candidates[Math.floor(rand() * candidates.length)]);
+        } else {
+          out.push(allKinds[i % allKinds.length]);
+        }
       }
-    }
-    for (let i = kinds.length - 1; i > 0; i--) {
-      const j = Math.floor(rand() * (i + 1));
-      [kinds[i], kinds[j]] = [kinds[j], kinds[i]];
-    }
+      for (let i = out.length - 1; i > 0; i--) {
+        const j = Math.floor(rand() * (i + 1));
+        [out[i], out[j]] = [out[j], out[i]];
+      }
+      return out;
+    };
+
+    const looseKinds = pickBalancedKinds(looseQuota);
+    const bagContainedKinds = pickBalancedKinds(bagItemsQuota);
 
     // Phase A quota: solid floor-to-above-eye-level wall right behind the closed entrance door!
     const entranceQuota = Math.min(
-      isExtreme ? 130 : Math.max(54, Math.floor(stage.totalItems * 0.52)),
-      stage.totalItems,
+      isExtreme ? 130 : Math.max(48, Math.floor(looseQuota * 0.44)),
+      looseQuota,
     );
-    const entranceKinds = kinds.slice(0, entranceQuota).sort(
+    const entranceKinds = looseKinds.slice(0, entranceQuota).sort(
       (a, b) => TRASH_DEFINITIONS[b].volume - TRASH_DEFINITIONS[a].volume + (rand() - 0.5) * 12,
     );
-    const interiorKinds = kinds.slice(entranceQuota).sort(
+    const interiorKinds = looseKinds.slice(entranceQuota).sort(
       (a, b) => TRASH_DEFINITIONS[b].volume - TRASH_DEFINITIONS[a].volume + (rand() - 0.5) * 16,
     );
-    const orderedKinds = [...entranceKinds, ...interiorKinds];
+    const orderedLooseKinds = [...entranceKinds, ...interiorKinds];
 
-    // Phase A: 8 tightly interlocking columns right behind the closed door (z=2.54 & z=2.16)
     const entranceWallCols: Array<[number, number]> = [
-      [-0.58, 2.52],
-      [-0.24, 2.54],
-      [0.1, 2.54],
-      [0.42, 2.51],
-      [-0.52, 2.16],
-      [-0.18, 2.18],
-      [0.16, 2.18],
-      [0.44, 2.15],
+      [-0.58, 2.52], [-0.24, 2.54], [0.1, 2.54], [0.42, 2.51],
+      [-0.52, 2.16], [-0.18, 2.18], [0.16, 2.18], [0.44, 2.15],
     ];
 
-    // Phase B: Pre-computed room-wide valid columns for extreme ceiling-packing + organic mounds
-    const roomGridCells: Array<[number, number]> = [];
-    for (let gx = -2.04; gx <= 2.04; gx += 0.27) {
-      for (let gz = -2.44; gz <= 2.46; gz += 0.27) {
-        if (this.getFurnitureSurfaceY(gx, gz, 0.08) !== null) {
-          roomGridCells.push([gx, gz]);
+    // Pre-computed valid placement cells across ALL rooms of the active apartment layout!
+    interface GridCell {
+      x: number;
+      z: number;
+      baseY: number;
+      ceilingY: number;
+      isBackZone: boolean;
+    }
+    const allRoomCells: GridCell[] = [];
+    const backRoomCells: GridCell[] = [];
+    const cellStep = isExtreme ? 0.27 : 0.31;
+
+    for (const zone of this.apartment.spawnZones) {
+      for (let gx = zone.minX + 0.08; gx <= zone.maxX - 0.08; gx += cellStep) {
+        for (let gz = zone.minZ + 0.08; gz <= zone.maxZ - 0.08; gz += cellStep) {
+          const furnY = this.getFurnitureSurfaceY(gx, gz, 0.08, zone.baseY);
+          if (furnY === null) continue;
+          const cell: GridCell = {
+            x: gx,
+            z: gz,
+            baseY: furnY,
+            ceilingY: zone.ceilingY,
+            isBackZone: zone.isBackZone || gz < -0.55,
+          };
+          allRoomCells.push(cell);
+          if (cell.isBackZone) backRoomCells.push(cell);
         }
       }
     }
 
-    const interiorMounds: Array<{ x: number; z: number; spreadX: number; spreadZ: number }> = [
-      { x: -0.08, z: 1.62, spreadX: 0.98, spreadZ: 0.44 },
-      { x: 0.02, z: -0.45, spreadX: 0.92, spreadZ: 0.82 },
-      { x: -0.92, z: -1.18, spreadX: 0.68, spreadZ: 0.94 },
-      { x: -0.82, z: 0.72, spreadX: 0.72, spreadZ: 0.78 },
-      { x: 1.02, z: 0.82, spreadX: 0.78, spreadZ: 0.84 },
-      { x: 1.55, z: -1.38, spreadX: 0.6, spreadZ: 0.92 },
-      { x: 0.05, z: -1.88, spreadX: 1.05, spreadZ: 0.58 },
-      { x: 1.18, z: 1.92, spreadX: 0.65, spreadZ: 0.55 },
-    ];
-
     const doorwayCeilingCap = 2.2;
-    const interiorCeilingCap = isExtreme ? 2.9 : stage.totalItems >= 200 ? 2.55 : 2.34;
-
-    // Count instances per prototype & category as we pack valid placements
     const protoCounts = new Map<string, number>();
     const protoMap = new Map<string, TrashPrototype>();
     const ringCounts = new Map<TrashCategory, number>();
     for (const cat of stage.activeCategories) ringCounts.set(cat, 0);
 
-    for (let i = 0; i < orderedKinds.length; i++) {
-      const kind = orderedKinds[i];
+    const registerTrashItem = (
+      kind: TrashKind,
+      variantSeed: number,
+      state: ItemState,
+      posX: number,
+      posY: number,
+      posZ: number,
+      rotY: number,
+      tiltX: number,
+      tiltZ: number,
+      baseScale: number,
+      bounds: ReturnType<CleaningGameEngine['measureRotatedProtoBounds']>,
+    ): TrashInstance => {
       const def = TRASH_DEFINITIONS[kind];
       const effectiveCategory = resolveEffectiveCategory(def, stage.activeCategories);
-      const variantSeed = i + 1;
       const proto = this.factory.getTrashPrototype(kind, variantSeed);
-
-      const rotY = rand() * Math.PI * 2;
-      const tiltX = (rand() - 0.5) * 0.1;
-      const tiltZ = (rand() - 0.5) * 0.1;
-      // Slightly denser scale on extreme 1,200-item stage so wall-to-wall floor-to-ceiling fits tightly
-      const baseScale = isExtreme
-        ? 0.96 + ((variantSeed * 17) % 10) * 0.012
-        : 1.08 + ((variantSeed * 17) % 10) * 0.014;
-
-      const bounds = this.measureRotatedProtoBounds(proto.localBox, tiltX, rotY, tiltZ, baseScale);
-      const { minYOffset, halfW, halfD, exactHeight, centerOffsetX, centerOffsetZ } = bounds;
-
-      let foundSpot = false;
-      let bestX = -0.1;
-      let bestZ = 1.95;
-      let bestY = 0;
-      let bestScore = Infinity;
-
-      const isEntranceWallItem = i < entranceQuota;
-      const attempts = isExtreme ? 26 : 18;
-
-      for (let attempt = 0; attempt < attempts; attempt++) {
-        let cx: number;
-        let cz: number;
-
-        if (isEntranceWallItem && attempt < (isExtreme ? 16 : 14)) {
-          const col = entranceWallCols[(i + attempt) % entranceWallCols.length];
-          cx = THREE.MathUtils.clamp(col[0] + (rand() - 0.5) * 0.15, -0.78, 0.58);
-          cz = THREE.MathUtils.clamp(col[1] + (rand() - 0.5) * 0.12, 1.94, 2.58 - halfD * 0.45);
-        } else if (isExtreme && roomGridCells.length > 0) {
-          // Sample across the entire room floor/bed/table grid so the hoard rises wall-to-wall up to the ceiling!
-          const cell = roomGridCells[Math.floor(rand() * roomGridCells.length)];
-          cx = THREE.MathUtils.clamp(
-            cell[0] + (rand() - 0.5) * 0.24,
-            ROOM_BOUNDS.minX + halfW + 0.04,
-            ROOM_BOUNDS.maxX - halfW - 0.04,
-          );
-          cz = THREE.MathUtils.clamp(
-            cell[1] + (rand() - 0.5) * 0.24,
-            ROOM_BOUNDS.minZ + halfD + 0.04,
-            2.58 - halfD * 0.45,
-          );
-        } else {
-          const mound = interiorMounds[(i + attempt) % interiorMounds.length];
-          const rx = (rand() + rand() - 1) * mound.spreadX;
-          const rz = (rand() + rand() - 1) * mound.spreadZ;
-          cx = THREE.MathUtils.clamp(
-            mound.x + rx,
-            ROOM_BOUNDS.minX + halfW + 0.06,
-            ROOM_BOUNDS.maxX - halfW - 0.06,
-          );
-          cz = THREE.MathUtils.clamp(
-            mound.z + rz,
-            ROOM_BOUNDS.minZ + halfD + 0.06,
-            2.56 - halfD * 0.45,
-          );
-        }
-
-        const furnY = this.getFurnitureSurfaceY(cx + centerOffsetX, cz + centerOffsetZ, Math.max(halfW, halfD));
-        if (furnY === null) continue;
-
-        const stackedY = this.computeSupportY(
-          cx + centerOffsetX,
-          cz + centerOffsetZ,
-          halfW,
-          halfD,
-          furnY,
-          null,
-        );
-
-        const capY = cz > 1.92 ? doorwayCeilingCap : interiorCeilingCap;
-        if (stackedY + exactHeight > capY) continue;
-        if (!isExtreme) {
-          const maxAllowedY = furnY + (stage.pileMaxLayers - 1) * 0.22;
-          if (stackedY > maxAllowedY && attempt < attempts - 4) continue;
-        }
-
-        const score = stackedY + rand() * 0.09;
-        if (score < bestScore) {
-          bestScore = score;
-          bestX = cx;
-          bestZ = cz;
-          bestY = stackedY;
-          foundSpot = true;
-          if (bestScore < 0.025) break;
-        }
-      }
-
-      // Deterministic full-room fallback scan on extreme mode so every single gap up to 2.90m gets packed!
-      if (!foundSpot && isExtreme) {
-        const startIdx = (i * 17) % roomGridCells.length;
-        for (let k = 0; k < roomGridCells.length; k += 2) {
-          const cell = roomGridCells[(startIdx + k) % roomGridCells.length];
-          const cx = THREE.MathUtils.clamp(
-            cell[0],
-            ROOM_BOUNDS.minX + halfW + 0.04,
-            ROOM_BOUNDS.maxX - halfW - 0.04,
-          );
-          const cz = THREE.MathUtils.clamp(
-            cell[1],
-            ROOM_BOUNDS.minZ + halfD + 0.04,
-            2.56 - halfD * 0.45,
-          );
-          const furnY = this.getFurnitureSurfaceY(cx + centerOffsetX, cz + centerOffsetZ, Math.max(halfW, halfD));
-          if (furnY === null) continue;
-          const stackedY = this.computeSupportY(cx + centerOffsetX, cz + centerOffsetZ, halfW, halfD, furnY, null);
-          const capY = cz > 1.92 ? doorwayCeilingCap : interiorCeilingCap;
-          if (stackedY + exactHeight <= capY) {
-            bestX = cx;
-            bestZ = cz;
-            bestY = stackedY;
-            foundSpot = true;
-            break;
-          }
-        }
-      }
-
-      // If the room is physically 100% full to the ceiling, skip gracefully so zero items ever clip the ceiling!
-      if (!foundSpot) continue;
-
       const instanceIndex = protoCounts.get(proto.key) ?? 0;
       protoCounts.set(proto.key, instanceIndex + 1);
       protoMap.set(proto.key, proto);
@@ -1148,20 +1467,20 @@ export class CleaningGameEngine {
         instanceIndex,
         ringIndex,
         baseScale,
-        minYOffset,
+        minYOffset: bounds.minYOffset,
         handGroup: null,
-        state: 'pile',
-        pos: new THREE.Vector3(bestX, bestY, bestZ),
+        state,
+        pos: new THREE.Vector3(posX, posY, posZ),
         vel: new THREE.Vector3(),
         baseRotY: rotY,
         tiltX,
         tiltZ,
-        halfW,
-        halfD,
-        exactHeight,
-        centerOffsetX,
-        centerOffsetZ,
-        supportY: bestY,
+        halfW: bounds.halfW,
+        halfD: bounds.halfD,
+        exactHeight: bounds.exactHeight,
+        centerOffsetX: bounds.centerOffsetX,
+        centerOffsetZ: bounds.centerOffsetZ,
+        supportY: posY,
         gridMinX: 0,
         gridMaxX: 0,
         gridMinZ: 0,
@@ -1173,17 +1492,246 @@ export class CleaningGameEngine {
         flyProgress: 0,
         flyDuration: 0.32,
         flyTargetBin: null,
+        flyCreditBin: null,
         flyIsCorrect: false,
         scaleCurrent: 1,
       };
-
       this.trashItems.push(item);
-      this.addToSpatialGrid(item);
+      if (state === 'pile') {
+        this.addToSpatialGrid(item);
+      }
+      return item;
+    };
+
+    // --- 1. Place Loose Trash Items across Entrance Wall & All Rooms ---
+    for (let i = 0; i < orderedLooseKinds.length; i++) {
+      const kind = orderedLooseKinds[i];
+      const variantSeed = i + 1;
+      const proto = this.factory.getTrashPrototype(kind, variantSeed);
+
+      const rotY = rand() * Math.PI * 2;
+      const tiltX = (rand() - 0.5) * 0.1;
+      const tiltZ = (rand() - 0.5) * 0.1;
+      const baseScale = isExtreme
+        ? 0.96 + ((variantSeed * 17) % 10) * 0.012
+        : 1.08 + ((variantSeed * 17) % 10) * 0.014;
+
+      const bounds = this.measureRotatedProtoBounds(proto.localBox, tiltX, rotY, tiltZ, baseScale);
+      const { halfW, halfD, exactHeight, centerOffsetX, centerOffsetZ } = bounds;
+
+      let foundSpot = false;
+      let bestX = -0.1;
+      let bestZ = 1.95;
+      let bestY = 0;
+      let bestScore = Infinity;
+
+      const isEntranceWallItem = i < entranceQuota;
+      const attempts = isExtreme ? 24 : 18;
+
+      for (let attempt = 0; attempt < attempts; attempt++) {
+        let cx: number;
+        let cz: number;
+        let zoneBaseY = 0;
+        let zoneCapY = this.apartment.ceilingY - 0.18;
+
+        if (isEntranceWallItem && attempt < (isExtreme ? 16 : 14)) {
+          const col = entranceWallCols[(i + attempt) % entranceWallCols.length];
+          cx = THREE.MathUtils.clamp(col[0] + (rand() - 0.5) * 0.15, -0.78, 0.58);
+          cz = THREE.MathUtils.clamp(col[1] + (rand() - 0.5) * 0.12, 1.94, 2.58 - halfD * 0.45);
+          zoneBaseY = 0;
+          zoneCapY = doorwayCeilingCap;
+        } else if (allRoomCells.length > 0) {
+          const cell = allRoomCells[Math.floor(rand() * allRoomCells.length)];
+          cx = cell.x + (rand() - 0.5) * 0.2;
+          cz = cell.z + (rand() - 0.5) * 0.2;
+          zoneBaseY = cell.baseY;
+          zoneCapY = cz > 1.92 && cx > -1.0 && cx < 0.8 ? doorwayCeilingCap : cell.ceilingY;
+        } else {
+          continue;
+        }
+
+        const furnY = this.getFurnitureSurfaceY(
+          cx + centerOffsetX,
+          cz + centerOffsetZ,
+          Math.max(halfW, halfD),
+          zoneBaseY,
+        );
+        if (furnY === null) continue;
+
+        const stackedY = this.computeSupportY(
+          cx + centerOffsetX,
+          cz + centerOffsetZ,
+          halfW,
+          halfD,
+          furnY,
+          null,
+          zoneCapY,
+        );
+
+        if (stackedY + exactHeight > zoneCapY) continue;
+        if (!isExtreme) {
+          const maxAllowedY = furnY + (stage.pileMaxLayers - 1) * 0.22;
+          if (stackedY > maxAllowedY && attempt < attempts - 4) continue;
+        }
+
+        const score = (stackedY - furnY) + rand() * 0.12;
+        if (score < bestScore) {
+          bestScore = score;
+          bestX = cx;
+          bestZ = cz;
+          bestY = stackedY;
+          foundSpot = true;
+          if (bestScore < 0.03) break;
+        }
+      }
+
+      // Full-room fallback scan on extreme mode so every single gap up to ceiling gets packed!
+      if (!foundSpot && isExtreme && allRoomCells.length > 0) {
+        const startIdx = (i * 17) % allRoomCells.length;
+        for (let k = 0; k < allRoomCells.length; k += 2) {
+          const cell = allRoomCells[(startIdx + k) % allRoomCells.length];
+          const cx = cell.x;
+          const cz = cell.z;
+          const furnY = this.getFurnitureSurfaceY(
+            cx + centerOffsetX,
+            cz + centerOffsetZ,
+            Math.max(halfW, halfD),
+            cell.baseY,
+          );
+          if (furnY === null) continue;
+          const capY = cz > 1.92 && cx > -1.0 && cx < 0.8 ? doorwayCeilingCap : cell.ceilingY;
+          const stackedY = this.computeSupportY(
+            cx + centerOffsetX,
+            cz + centerOffsetZ,
+            halfW,
+            halfD,
+            furnY,
+            null,
+            capY,
+          );
+          if (stackedY + exactHeight <= capY) {
+            bestX = cx;
+            bestZ = cz;
+            bestY = stackedY;
+            foundSpot = true;
+            break;
+          }
+        }
+      }
+
+      if (!foundSpot) continue;
+
+      registerTrashItem(
+        kind,
+        variantSeed,
+        'pile',
+        bestX,
+        bestY,
+        bestZ,
+        rotY,
+        tiltX,
+        tiltZ,
+        baseScale,
+        bounds,
+      );
+    }
+
+    // --- 2. Spawn Stuffed Tied Garbage Bags (パンパンのゴミ袋) piled in Back Rooms / Loft / Oshiire! ---
+    if (stage.stuffedBagCount > 0) {
+      const candidatePool = backRoomCells.length > 0 ? backRoomCells : allRoomCells;
+      let bagKindCursor = 0;
+      for (let b = 0; b < stage.stuffedBagCount; b++) {
+        let bx = 0;
+        let by = 0;
+        let bz = -1.6;
+        let placed = false;
+
+        for (let attempt = 0; attempt < 24; attempt++) {
+          if (candidatePool.length === 0) break;
+          const cell = candidatePool[Math.floor(rand() * candidatePool.length)];
+          const cx = cell.x + (rand() - 0.5) * 0.16;
+          const cz = cell.z + (rand() - 0.5) * 0.16;
+          // Stack cleanly atop existing loose trash or other stuffed bags in the back!
+          let sy = this.computeSupportY(cx, cz, 0.28, 0.28, cell.baseY, null, cell.ceilingY);
+          for (const prevBag of this.stuffedBags) {
+            const distXZ = Math.hypot(cx - prevBag.pos.x, cz - prevBag.pos.z);
+            if (distXZ < 0.48 && prevBag.pos.y >= cell.baseY - 0.2 && prevBag.pos.y < cell.ceilingY) {
+              sy = Math.max(sy, prevBag.pos.y + prevBag.height * 0.82);
+            }
+          }
+          if (sy + 0.64 <= cell.ceilingY) {
+            bx = cx;
+            by = sy;
+            bz = cz;
+            placed = true;
+            break;
+          }
+        }
+        if (!placed) continue;
+
+        const spec = bagPlan[b] ?? { tightness: 'loose' as const, count: 8, openSec: 1.55 };
+        // Pre-allocate 7-14 hidden instanced trash items inside this bag so opening bursts them out!
+        const contained: TrashInstance[] = [];
+        for (let k = 0; k < spec.count; k++) {
+          const kind = bagContainedKinds[bagKindCursor % Math.max(1, bagContainedKinds.length)];
+          bagKindCursor += 1;
+          const vSeed = 5000 + b * 20 + k;
+          const proto = this.factory.getTrashPrototype(kind, vSeed);
+          const rotY = rand() * Math.PI * 2;
+          const tiltX = (rand() - 0.5) * 0.12;
+          const tiltZ = (rand() - 0.5) * 0.12;
+          const sc = 1.04;
+          const bounds = this.measureRotatedProtoBounds(proto.localBox, tiltX, rotY, tiltZ, sc);
+          const inner = registerTrashItem(
+            kind,
+            vSeed,
+            'inside_bag',
+            bx,
+            by + 0.25,
+            bz,
+            rotY,
+            tiltX,
+            tiltZ,
+            sc,
+            bounds,
+          );
+          contained.push(inner);
+        }
+
+        const bagMesh = this.factory.createStuffedTrashBagMesh(b, spec.tightness);
+        const rotY = rand() * Math.PI * 2;
+        bagMesh.position.set(bx, by, bz);
+        bagMesh.rotation.y = rotY;
+        const bagId = this.stuffedBags.length;
+        const hitMeshes: THREE.Object3D[] = [];
+        bagMesh.traverse((obj) => {
+          if ((obj as THREE.Mesh).isMesh) {
+            obj.userData.stuffedBagId = bagId;
+            hitMeshes.push(obj);
+            this.stuffedBagHitMeshes.push(obj);
+          }
+        });
+        this.scene.add(bagMesh);
+
+        this.stuffedBags.push({
+          id: bagId,
+          mesh: bagMesh,
+          hitMeshes,
+          pos: new THREE.Vector3(bx, by, bz),
+          baseRotY: rotY,
+          radius: spec.tightness === 'tight' ? 0.34 : 0.31,
+          height: spec.tightness === 'tight' ? 0.66 : 0.62,
+          tightness: spec.tightness,
+          openDurationSec: spec.openSec,
+          opened: false,
+          containedItems: contained,
+        });
+      }
     }
 
     this.actualTotalItems = this.trashItems.length;
 
-    // Allocate GPU InstancedMesh batches (~65 draw calls TOTAL even for 1,200 multi-part trash items!)
+    // Allocate GPU InstancedMesh batches (~65 draw calls TOTAL even for 1,200+ items!)
     for (const [key, count] of protoCounts.entries()) {
       const proto = protoMap.get(key)!;
       const meshes: THREE.InstancedMesh[] = proto.parts.map((part) => {
@@ -1197,13 +1745,22 @@ export class CleaningGameEngine {
       this.trashBatches.set(key, { proto, meshes });
     }
 
-    // Allocate 10 GPU InstancedMesh batches for Skill Lv2 category color-sense aura rings
+    // Allocate 10 GPU InstancedMesh batches for active Color Sense Lv1+ category rings
     const ringGeo = this.factory.getCategoryRingGeometry();
+    const colorTier = getColorSenseActiveTier(
+      this.skills,
+      this.skillTimers.colorSense.activeRem > 0,
+    );
     for (const [cat, count] of ringCounts.entries()) {
       if (count <= 0) continue;
-      const rMesh = new THREE.InstancedMesh(ringGeo, this.factory.getCategoryRingMaterial(cat), count);
+      const rMesh = new THREE.InstancedMesh(
+        ringGeo,
+        this.factory.getCategoryRingMaterial(cat),
+        count,
+      );
       rMesh.frustumCulled = false;
-      rMesh.visible = this.skills.colorSense >= 2;
+      rMesh.renderOrder = 4;
+      rMesh.visible = colorTier >= 1;
       this.scene.add(rMesh);
       this.ringBatches.set(cat, rMesh);
     }
@@ -1220,15 +1777,106 @@ export class CleaningGameEngine {
     }
   }
 
+  // === Room-Owner's Randomly Selected Lost Valuables + Entrance Door Notice ===
+  private spawnValuablesAndDoorNotice(stage: StageConfig) {
+    // True random selection each run so players always check the notice taped on the entrance door!
+    const pool = [...ALL_VALUABLE_KINDS];
+    for (let i = pool.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [pool[i], pool[j]] = [pool[j], pool[i]];
+    }
+    const chosenKinds = pool.slice(0, Math.min(stage.valuableCount, pool.length));
+
+    const zones = this.apartment.spawnZones;
+    chosenKinds.forEach((kind, idx) => {
+      const def = VALUABLE_DEFINITIONS[kind];
+      const mesh = this.factory.createValuableMesh(kind);
+
+      // Spread valuables across distinct rooms (main room, loft, bathroom, toilet, oshiire!)
+      const zone = zones[(idx + 1) % zones.length] ?? zones[0];
+      let vx = (zone.minX + zone.maxX) * 0.5;
+      let vz = (zone.minZ + zone.maxZ) * 0.5;
+      let vy = zone.baseY;
+
+      for (let attempt = 0; attempt < 18; attempt++) {
+        const cx = zone.minX + 0.22 + Math.random() * Math.max(0.2, zone.maxX - zone.minX - 0.44);
+        const cz = zone.minZ + 0.22 + Math.random() * Math.max(0.2, zone.maxZ - zone.minZ - 0.44);
+        const furnY = this.getFurnitureSurfaceY(cx, cz, 0.16, zone.baseY);
+        if (furnY === null) continue;
+        const supY = this.computeSupportY(cx, cz, 0.16, 0.16, furnY, null, zone.ceilingY);
+        if (supY + 0.3 < zone.ceilingY) {
+          vx = cx;
+          vy = supY + 0.01;
+          vz = cz;
+          break;
+        }
+      }
+
+      const rotY = Math.random() * Math.PI * 2;
+      mesh.position.set(vx, vy, vz);
+      mesh.rotation.y = rotY;
+      const hitMeshes: THREE.Object3D[] = [];
+      mesh.traverse((obj) => {
+        if ((obj as THREE.Mesh).isMesh) {
+          obj.userData.valuableId = idx;
+          hitMeshes.push(obj);
+          this.valuableHitMeshes.push(obj);
+        }
+      });
+      this.scene.add(mesh);
+
+      this.valuables.push({
+        id: idx,
+        def,
+        mesh,
+        hitMeshes,
+        state: 'world',
+        pos: new THREE.Vector3(vx, vy, vz),
+        vel: new THREE.Vector3(),
+        baseRotY: rotY,
+        flyStart: new THREE.Vector3(),
+        flyEnd: new THREE.Vector3(),
+        flyProgress: 0,
+        flyDuration: 0.34,
+      });
+    });
+
+    this.refreshDoorNotice();
+  }
+
+  private refreshDoorNotice() {
+    const defs = this.valuables.map((v) => v.def);
+    const recoveredSet = new Set<string>(
+      this.valuables.filter((v) => v.state === 'recovered').map((v) => v.def.kind),
+    );
+    const tex = createDoorNoticeTexture(
+      defs,
+      recoveredSet,
+      this.renderer.capabilities.getMaxAnisotropy(),
+    );
+    this.apartment.setDoorNoticeTexture(tex);
+  }
+
   private applyColorSenseVisuals() {
-    const showRoomRings = this.skills.colorSense >= 2;
+    const tier = getColorSenseActiveTier(this.skills, this.skillTimers.colorSense.activeRem > 0);
+    const showRoomRings = tier >= 1;
+    const xRay = tier >= 2;
     for (const rm of this.ringBatches.values()) {
       rm.visible = showRoomRings;
+      const mat = rm.material as THREE.MeshBasicMaterial;
+      mat.depthTest = !xRay;
+      mat.opacity = xRay ? 0.88 : 0.94;
+      mat.needsUpdate = true;
     }
   }
 
-  private getFurnitureSurfaceY(x: number, z: number, radius: number): number | null {
-    let surface = 0;
+  private getFurnitureSurfaceY(
+    x: number,
+    z: number,
+    radius: number,
+    minFloorY = 0,
+  ): number | null {
+    let surface = minFloorY;
     for (const obs of this.apartment.obstacles) {
       if (
         x + radius * 0.6 > obs.minX &&
@@ -1236,6 +1884,16 @@ export class CleaningGameEngine {
         z + radius * 0.6 > obs.minZ &&
         z - radius * 0.6 < obs.maxZ
       ) {
+        // Elevated decks (Loft / Oshiire middle shelf) only affect items starting on/above that deck!
+        if (obs.isElevatedDeck) {
+          if (minFloorY >= (obs.minY ?? obs.topY - 0.15) - 0.12) {
+            if (!obs.allowTrashOnTop) return null;
+            surface = Math.max(surface, obs.topY);
+          }
+          continue;
+        }
+        // Floor-level furniture only blocks items on the lower floor, never items up on the Loft!
+        if (minFloorY > obs.topY + 0.25) continue;
         if (!obs.allowTrashOnTop) return null;
         surface = Math.max(surface, obs.topY);
       }
@@ -1250,6 +1908,7 @@ export class CleaningGameEngine {
     halfD: number,
     furnitureY: number,
     excludeItem: TrashInstance | null,
+    maxCeilingY = Infinity,
   ): number {
     let y = furnitureY;
     const nearby = this.querySpatialGrid(
@@ -1264,6 +1923,7 @@ export class CleaningGameEngine {
     for (let i = 0; i < nearby.length; i++) {
       const other = nearby[i];
       if (other === excludeItem || other.state !== 'pile') continue;
+      if (other.pos.y < furnitureY - 0.25 || other.pos.y >= maxCeilingY) continue;
       if (excludeItem && other.pos.y > excludeItem.pos.y + 0.03) continue;
       const ox = other.pos.x + other.centerOffsetX;
       const oz = other.pos.z + other.centerOffsetZ;
@@ -1278,7 +1938,7 @@ export class CleaningGameEngine {
     return y;
   }
 
-  // O(1) Localized Pile Support Recalculation (only updates the affected neighborhood and wakes falling items!)
+  // O(1) Localized Pile Support Recalculation (respects Loft / Oshiire shelf floors!)
   private recalculatePileSupportsNear(cx: number, cz: number, radius = 0.78) {
     const local = this.querySpatialGrid(cx - radius, cx + radius, cz - radius, cz + radius);
     const pile = local.filter((t) => t.state === 'pile');
@@ -1291,7 +1951,22 @@ export class CleaningGameEngine {
       const item = pile[i];
       const ix = item.pos.x + item.centerOffsetX;
       const iz = item.pos.z + item.centerOffsetZ;
-      const furnY = this.getFurnitureSurfaceY(ix, iz, Math.max(item.halfW, item.halfD)) ?? 0;
+      // Keep items on elevated decks (Loft / Oshiire middle shelf) anchored to their deck floor!
+      let minFloor = 0;
+      for (const obs of this.apartment.obstacles) {
+        if (
+          obs.isElevatedDeck &&
+          obs.allowTrashOnTop &&
+          item.pos.y >= obs.topY - 0.08 &&
+          ix >= obs.minX &&
+          ix <= obs.maxX &&
+          iz >= obs.minZ &&
+          iz <= obs.maxZ
+        ) {
+          minFloor = Math.max(minFloor, obs.topY);
+        }
+      }
+      const furnY = this.getFurnitureSurfaceY(ix, iz, Math.max(item.halfW, item.halfD), minFloor) ?? minFloor;
       let newY = furnY;
 
       const under = this.querySpatialGrid(
@@ -1303,6 +1978,7 @@ export class CleaningGameEngine {
       for (let j = 0; j < under.length; j++) {
         const lower = under[j];
         if (lower === item || lower.state !== 'pile' || lower.supportY >= item.pos.y + 0.02) continue;
+        if (lower.pos.y < minFloor - 0.15) continue;
         const lx = lower.pos.x + lower.centerOffsetX;
         const lz = lower.pos.z + lower.centerOffsetZ;
         if (
@@ -1369,8 +2045,23 @@ export class CleaningGameEngine {
   }
 
   private isRoachFloorClear(x: number, z: number): boolean {
-    if (x < -2.14 || x > 2.14 || z < -2.54 || z > 2.48) return false;
+    const b = this.apartment.interiorBounds;
+    if (x < b.minX + 0.14 || x > b.maxX - 0.14 || z < b.minZ + 0.14 || z > b.maxZ - 0.18) {
+      return false;
+    }
+    // Keep roaches inside actual walkable ground-floor zones
+    let insideGroundZone = false;
+    for (const zn of this.apartment.spawnZones) {
+      if (!zn.allowRoach || zn.baseY > 0.08) continue;
+      if (x >= zn.minX - 0.12 && x <= zn.maxX + 0.12 && z >= zn.minZ - 0.12 && z <= zn.maxZ + 0.12) {
+        insideGroundZone = true;
+        break;
+      }
+    }
+    if (!insideGroundZone) return false;
+
     for (const obs of this.apartment.obstacles) {
+      if (obs.isElevatedDeck) continue;
       if (x > obs.minX - 0.1 && x < obs.maxX + 0.1 && z > obs.minZ - 0.1 && z < obs.maxZ + 0.1) {
         return false;
       }
@@ -1387,13 +2078,16 @@ export class CleaningGameEngine {
   ): [number, number] {
     const candidates: Array<[number, number]> = [];
 
-    // 1. Dark shadows along wall baseboards & furniture edges
+    // 1. Dark shadows along wall baseboards & furniture edges (main room + extra wings)
     const staticShadows: Array<[number, number]> = [
       [-1.52, 1.55], [-1.52, 0.45], [-1.52, -0.35], [-2.08, -1.2], [-2.08, -2.15],
       [2.08, 2.2], [2.08, 1.38], [1.65, 0.85], [1.65, 0.12], [1.05, -0.75],
       [1.05, -1.65], [1.05, -2.35], [-0.55, -2.46], [0.42, -2.46], [-1.45, -2.46],
       [-0.62, -0.45], [0.66, -0.45], [0.02, -0.9], [0.02, 0.02], [1.55, 2.38],
       [-1.55, 2.38],
+      // East Bath / Toilet & West Oshiire shadow spots (automatically filtered if not present)
+      [2.85, 1.85], [3.65, 1.85], [2.85, 0.65], [2.85, -1.55], [3.65, -1.75],
+      [-2.75, -1.4], [-3.25, -0.6], [-2.75, 0.3],
     ];
     for (const s of staticShadows) {
       const sx = s[0] + (rng() - 0.5) * 0.16;
@@ -1419,13 +2113,12 @@ export class CleaningGameEngine {
     let bestScore = -Infinity;
     for (const c of candidates) {
       const distFromSelf = Math.hypot(c[0] - fromX, c[1] - fromZ);
-      if (distFromSelf < 0.35) continue; // Move to a different hiding spot
+      if (distFromSelf < 0.35) continue;
       let score = rng() * 0.75;
       if (awayFromPlayer) {
         const distFromPlayer = Math.hypot(c[0] - this.playerPos.x, c[1] - this.playerPos.z);
         score += distFromPlayer * 1.4 - Math.abs(distFromSelf - 1.7) * 0.35;
       } else {
-        // Short sneaky dart (0.65m - 1.9m) between nearby hiding spots
         score -= Math.abs(distFromSelf - 1.25) * 0.85;
       }
       if (score > bestScore) {
@@ -1457,14 +2150,13 @@ export class CleaningGameEngine {
     }
   }
 
-  // === Interactive Entrance Door Open / Close ===
+  // === Interactive Entrance Door & Interior Room Doors ===
   private toggleEntranceDoor() {
     this.doorOpen = !this.doorOpen;
     this.sound.playDoorToggle(this.doorOpen);
 
     if (this.doorOpen && !this.doorRevealedOnce) {
       this.doorRevealedOnce = true;
-      // Dramatic first-reveal spill: nudge high doorway items slightly forward onto the threshold!
       const spillLimit = this.actualTotalItems >= 500 ? 6 : 3;
       const doorwayLoose = this.querySpatialGrid(-0.75, 0.55, 2.25, 2.65)
         .filter((it) => it.state === 'pile' && it.pos.z > 2.3 && it.pos.y > 0.72)
@@ -1481,27 +2173,94 @@ export class CleaningGameEngine {
         this.recalculatePileSupportsNear(-0.1, 2.55, 1.15);
       }
       this.disturbRoachesNear(-0.1, 2.2, 2.1);
+      const valNames = this.valuables.map((v) => v.def.shortJa).join('・');
       this.pushFeedback(
         'info',
         this.actualTotalItems >= 500
           ? `天井まで限界パンパン（全${this.actualTotalItems}個）のゴミ壁が…！`
-          : '目線の上までぎっしりゴミの壁が…！',
-        'Shiftでヘッドランプ点灯 · 左長押しでホールド / Spaceでゴミの上に登れる',
+          : `部屋主の探し物【${valNames}】を誤って捨てないよう注意！`,
+        'Rキーでライト点灯 · 探し物はドア外の「拾い物回収BOX」へ',
       );
     }
     this.emitHud();
   }
 
-  // === First-Person Hold (LMB-Hold), Release-Drop (LMB-Up), Stack/Spray (RMB) ===
+  private toggleInteriorDoor(door: InteractiveInteriorDoor) {
+    door.open = !door.open;
+    if (door.id.startsWith('oshiire')) {
+      this.sound.playFusumaSlide();
+    } else {
+      this.sound.playDoorToggle(door.open);
+    }
+    this.emitHud();
+  }
+
+  // === Stuffed Tied Garbage Bag Rip-Open ===
+  private ripOpenStuffedBag(bag: StuffedBagInstance) {
+    if (bag.opened) return;
+    bag.opened = true;
+    bag.mesh.visible = false;
+    this.openingBag = null;
+    this.bagOpenProgress = 0;
+    this.lookedStuffedBag = null;
+
+    this.sound.playBagRipOpen();
+    this.spawnBurst(bag.pos.x, bag.pos.y + 0.28, bag.pos.z, 0x94a3b8, 12);
+    this.spawnBurst(bag.pos.x, bag.pos.y + 0.34, bag.pos.z, 0xfbbf24, 6);
+
+    const bounds = this.apartment.interiorBounds;
+    const count = bag.containedItems.length;
+    bag.containedItems.forEach((item, idx) => {
+      const ang = (idx / Math.max(1, count)) * Math.PI * 2 + Math.random() * 0.55;
+      const spread = 0.16 + Math.random() * 0.22;
+      const sx = THREE.MathUtils.clamp(
+        bag.pos.x + Math.cos(ang) * spread,
+        bounds.minX + 0.22,
+        bounds.maxX - 0.22,
+      );
+      const sz = THREE.MathUtils.clamp(
+        bag.pos.z + Math.sin(ang) * spread,
+        bounds.minZ + 0.22,
+        bounds.maxZ - 0.22,
+      );
+      item.state = 'pile';
+      item.pos.set(sx, bag.pos.y + 0.22 + idx * 0.14, sz);
+      item.vel.set(0, 1.35 + Math.random() * 0.65, 0);
+      item.supportY = bag.pos.y;
+      item.scaleCurrent = 1;
+      this.addToSpatialGrid(item);
+      this.activeTrashItems.add(item);
+      this.syncItemInstanceTransform(item, true);
+    });
+
+    this.recalculatePileSupportsNear(bag.pos.x, bag.pos.z, 1.05);
+    this.disturbRoachesNear(bag.pos.x, bag.pos.z, 1.45);
+    this.pushFeedback(
+      'info',
+      `ゴミ袋を開封！中から ${count}個 のゴミが出てきた！`,
+      '出てきたゴミを分別して外のゴミ箱へ運ぼう',
+    );
+    this.emitHud();
+  }
+
+  // === First-Person Click-Hold / Click-Stack / RMB-Throw & Pop ===
+  private clearHoldThought() {
+    this.holdIdleSec = 0;
+    if (this.holdThought) {
+      this.holdThought = null;
+    }
+  }
+
   private holdLookedTrash() {
     if (!this.lookedTrash || this.lookedTrash.state !== 'pile') return;
-    if (this.holdingTrash || this.holdingGokijet) return;
+    if (this.holdingTrash || this.holdingValuable || this.holdingGokijet) return;
 
     const item = this.lookedTrash;
     const prevX = item.pos.x + item.centerOffsetX;
     const prevZ = item.pos.z + item.centerOffsetZ;
     item.state = 'holding';
     this.lookedTrash = null;
+    this.clearHoldThought();
 
     this.removeFromSpatialGrid(item);
     this.activeTrashItems.delete(item);
@@ -1515,52 +2274,181 @@ export class CleaningGameEngine {
 
     this.sound.playPickup(item.effectiveCategory);
     this.recalculatePileSupportsNear(prevX, prevZ, 0.78);
-    // Lifting a trash item flushes out any cockroach hiding underneath/beside it!
     this.disturbRoachesNear(prevX, prevZ, 1.05);
     this.emitHud();
   }
 
+  private holdLookedValuable() {
+    if (!this.lookedValuable || this.lookedValuable.state !== 'world') return;
+    if (this.holdingTrash || this.holdingValuable || this.holdingGokijet) return;
+
+    const val = this.lookedValuable;
+    const prevX = val.pos.x;
+    const prevZ = val.pos.z;
+    val.state = 'holding';
+    this.lookedValuable = null;
+    this.holdingValuable = val;
+    this.clearHoldThought();
+
+    this.handsRoot.add(val.mesh);
+    val.mesh.position.set(0.02, -0.24, -0.56);
+    val.mesh.scale.setScalar(0.8);
+
+    this.sound.playPickup('nonburnable');
+    this.disturbRoachesNear(prevX, prevZ, 1.0);
+    this.pushFeedback(
+      'valuable',
+      `探し物「${val.def.nameJa}」をホールド中！`,
+      'ゴミ箱に捨てると即ゲームオーバー！ドア右の「拾い物回収BOX」へ入れよう',
+    );
+    this.emitHud();
+  }
+
   private holdGokijet() {
-    if (this.holdingTrash || this.holdingGokijet) return;
+    if (this.holdingTrash || this.holdingValuable || this.holdingGokijet) return;
     this.holdingGokijet = true;
     this.lookedGokijet = false;
+    this.clearHoldThought();
     this.handsRoot.add(this.gokijet.group);
     this.gokijet.group.scale.setScalar(1.0);
     this.sound.playPickup('nonburnable');
     this.pushFeedback(
       'info',
-      'ゴキジェットをホールド中',
-      '左クリックを離さずゴキブリに近づき、右クリックで噴射して倒そう！',
+      'ゴキジェットを装備中',
+      '右クリック長押しで噴射 · 左クリックで足元に置く',
     );
     this.emitHud();
   }
 
   private stackHoldingTrash() {
-    if (!this.holdingTrash) return;
+    if (!this.holdingTrash && !this.holdingValuable) return;
     const capacity = getCarryCapacity(this.skills);
     if (this.heldItems.length >= capacity) {
       this.sound.playWrong();
       this.pushFeedback(
         'info',
         `スタック上限です（最大 ${capacity}個）`,
-        '外のゴミ箱へ運んで離すか、スキルで所持上限をアップしよう',
+        '右クリックでスローイングするか、Tabのスキルで所持上限をアップしよう',
       );
       this.emitHud();
       return;
     }
 
-    const item = this.holdingTrash;
+    this.clearHoldThought();
+
+    if (this.holdingValuable) {
+      const val = this.holdingValuable;
+      this.holdingValuable = null;
+      val.state = 'in_hand';
+      this.heldItems.push({ entryType: 'valuable', item: val });
+      this.activeHandIndex = this.heldItems.length - 1;
+      this.sound.playStack();
+      this.emitHud();
+      return;
+    }
+
+    const item = this.holdingTrash!;
     this.holdingTrash = null;
     item.state = 'in_hand';
-    this.heldItems.push(item);
+    this.heldItems.push({ entryType: 'trash', item });
     this.activeHandIndex = this.heldItems.length - 1;
+    this.lastStackedCategory = item.effectiveCategory;
     this.sound.playStack();
-    this.pushFeedback(
-      'info',
-      `${item.def.nameJa} をスタック（${this.heldItems.length}/${capacity}）`,
-      '続けて別のゴミを左クリック長押しでホールドできます',
-    );
     this.emitHud();
+  }
+
+  private popLastStackedToHold() {
+    if (this.holdingTrash || this.holdingValuable || this.holdingGokijet) return;
+    if (this.heldItems.length === 0) return;
+
+    const idx = Math.min(this.activeHandIndex, this.heldItems.length - 1);
+    const entry = this.heldItems.splice(idx, 1)[0];
+    this.activeHandIndex = Math.max(0, Math.min(this.activeHandIndex, this.heldItems.length - 1));
+    this.clearHoldThought();
+
+    if (entry.entryType === 'trash') {
+      const item = entry.item;
+      item.state = 'holding';
+      const handGrp = this.ensureItemHandGroup(item);
+      this.handsRoot.add(handGrp);
+      this.holdingTrash = item;
+      this.sound.playPickup(item.effectiveCategory);
+    } else {
+      const val = entry.item;
+      val.state = 'holding';
+      this.handsRoot.add(val.mesh);
+      this.holdingValuable = val;
+      this.sound.playPickup('nonburnable');
+    }
+    this.emitHud();
+  }
+
+  private throwHoldingItem() {
+    if (!this.holdingTrash && !this.holdingValuable) return;
+    this.updateCrosshairTarget();
+    this.clearHoldThought();
+
+    const camForward = this._vecC
+      .set(0, 0, -1)
+      .applyQuaternion(this.camera.quaternion)
+      .normalize();
+
+    if (this.holdingTrash) {
+      const item = this.holdingTrash;
+      this.holdingTrash = null;
+
+      if (this.lookedBin) {
+        this.tryDropSpecificTrashIntoBin(item, this.lookedBin);
+        return;
+      }
+
+      const handGrp = this.ensureItemHandGroup(item);
+      handGrp.getWorldPosition(this._vecA);
+      this.scene.add(handGrp);
+      handGrp.position.copy(this._vecA);
+      handGrp.scale.setScalar(0.92);
+
+      item.state = 'thrown';
+      item.pos.copy(this._vecA);
+      item.vel.set(
+        camForward.x * 7.6,
+        Math.max(camForward.y * 7.6 + 1.85, 0.8),
+        camForward.z * 7.6,
+      );
+      this.activeTrashItems.add(item);
+      this.sound.playStack();
+      this.emitHud();
+      return;
+    }
+
+    if (this.holdingValuable) {
+      const val = this.holdingValuable;
+      this.holdingValuable = null;
+
+      if (this.lookedKeepsakeBox) {
+        this.tryDropValuableIntoKeepsakeBox(val);
+        return;
+      }
+      if (this.lookedBin) {
+        this.tryDropValuableIntoBin(val, this.lookedBin);
+        return;
+      }
+
+      val.mesh.getWorldPosition(this._vecA);
+      this.scene.add(val.mesh);
+      val.mesh.position.copy(this._vecA);
+      val.mesh.scale.setScalar(0.95);
+
+      val.state = 'thrown';
+      val.pos.copy(this._vecA);
+      val.vel.set(
+        camForward.x * 6.9,
+        Math.max(camForward.y * 6.9 + 1.75, 0.7),
+        camForward.z * 6.9,
+      );
+      this.sound.playStack();
+      this.emitHud();
+    }
   }
 
   private tryDropSpecificTrashIntoBin(item: TrashInstance, targetBin: TrashCategory) {
@@ -1573,16 +2461,70 @@ export class CleaningGameEngine {
     const binPos = this.stationPositions.get(targetBin);
     if (!binPos) return;
 
-    const isCorrect = item.effectiveCategory === targetBin;
+    const autoSortActive = this.skillTimers.autoSort.activeRem > 0;
+    const isCorrect = autoSortActive || item.effectiveCategory === targetBin;
     item.state = 'flying_in';
     item.flyStart.copy(this._vecA);
     item.flyEnd.set(binPos.x, 0.84, binPos.z);
     item.flyProgress = 0;
-    item.flyDuration = isCorrect ? 0.28 : 0.24;
+    item.flyDuration = isCorrect ? 0.26 : 0.23;
     item.flyTargetBin = targetBin;
+    item.flyCreditBin = autoSortActive ? item.effectiveCategory : targetBin;
     item.flyIsCorrect = isCorrect;
     this.activeTrashItems.add(item);
 
+    this.emitHud();
+  }
+
+  private tryDropValuableIntoKeepsakeBox(val: ValuableInstance) {
+    val.mesh.getWorldPosition(this._vecA);
+    this.scene.add(val.mesh);
+    val.mesh.position.copy(this._vecA);
+    val.mesh.scale.setScalar(0.95);
+
+    val.state = 'flying_to_box';
+    val.flyStart.copy(this._vecA);
+    val.flyEnd.set(
+      this.apartment.keepsakeBoxPos.x,
+      this.apartment.keepsakeBoxPos.y + 0.36,
+      this.apartment.keepsakeBoxPos.z,
+    );
+    val.flyProgress = 0;
+    val.flyDuration = 0.3;
+    this.emitHud();
+  }
+
+  private tryDropValuableIntoBin(val: ValuableInstance, targetBin: TrashCategory) {
+    const binPos = this.stationPositions.get(targetBin);
+    if (!binPos) return;
+    val.mesh.getWorldPosition(this._vecA);
+    this.scene.add(val.mesh);
+    val.mesh.position.copy(this._vecA);
+    val.mesh.scale.setScalar(0.95);
+
+    val.state = 'flying_to_bin';
+    val.flyStart.copy(this._vecA);
+    val.flyEnd.set(binPos.x, 0.84, binPos.z);
+    val.flyProgress = 0;
+    val.flyDuration = 0.26;
+    this.emitHud();
+  }
+
+  private triggerOwnerRageGameOver(val: ValuableInstance) {
+    val.state = 'trashed';
+    val.mesh.visible = false;
+    this.phase = 'gameover';
+    this.isSpraying = false;
+    this.openingBag = null;
+    this.bagOpenProgress = 0;
+    this.gameOverItemNameJa = val.def.nameJa;
+    this.gameOverReasonJa = val.def.angryLineJa;
+
+    if (document.pointerLockElement === this.renderer.domElement) {
+      document.exitPointerLock?.();
+    }
+    this.sound.playOwnerRageGameOver();
+    this.spawnBurst(val.flyEnd.x, val.flyEnd.y, val.flyEnd.z, 0xef4444, 22);
     this.emitHud();
   }
 
@@ -1597,27 +2539,72 @@ export class CleaningGameEngine {
       return;
     }
     const idx = Math.min(this.activeHandIndex, this.heldItems.length - 1);
-    const item = this.heldItems.splice(idx, 1)[0];
+    const entry = this.heldItems.splice(idx, 1)[0];
     this.activeHandIndex = Math.max(0, Math.min(this.activeHandIndex, this.heldItems.length - 1));
-    this.tryDropSpecificTrashIntoBin(item, targetBin);
+    if (entry.entryType === 'trash') {
+      this.tryDropSpecificTrashIntoBin(entry.item, targetBin);
+    } else {
+      this.tryDropValuableIntoBin(entry.item, targetBin);
+    }
   }
 
-  private dropTrashToFloor(item: TrashInstance) {
+  private tryDropStackedIntoKeepsakeBox() {
+    if (this.heldItems.length === 0) {
+      this.pushFeedback(
+        'valuable',
+        '拾い物回収BOX（探し物専用）',
+        '玄関ドアの張り紙に書かれた探し物を見つけたらここに入れよう',
+      );
+      this.emitHud();
+      return;
+    }
+    let idx = Math.min(this.activeHandIndex, this.heldItems.length - 1);
+    if (this.heldItems[idx].entryType !== 'valuable') {
+      const anyValIdx = this.heldItems.findIndex((e) => e.entryType === 'valuable');
+      if (anyValIdx === -1) {
+        this.sound.playWrong();
+        this.pushFeedback(
+          'info',
+          '拾い物回収BOXにはゴミを入れられません',
+          'ここは部屋主の「探し物」専用ボックスです',
+        );
+        this.emitHud();
+        return;
+      }
+      idx = anyValIdx;
+    }
+    const entry = this.heldItems.splice(idx, 1)[0];
+    this.activeHandIndex = Math.max(0, Math.min(this.activeHandIndex, this.heldItems.length - 1));
+    if (entry.entryType === 'valuable') {
+      this.tryDropValuableIntoKeepsakeBox(entry.item);
+    }
+  }
+
+  private clampDropPoint(rawX: number, rawZ: number): [number, number] {
+    if (this.playerPos.z <= 2.8) {
+      const b = this.apartment.interiorBounds;
+      return [
+        THREE.MathUtils.clamp(rawX, b.minX + 0.18, b.maxX - 0.18),
+        THREE.MathUtils.clamp(rawZ, b.minZ + 0.18, b.maxZ - 0.18),
+      ];
+    }
+    return [
+      THREE.MathUtils.clamp(rawX, -4.8, 4.8),
+      THREE.MathUtils.clamp(rawZ, 3.02, 5.55),
+    ];
+  }
+
+  private dropTrashToFloor(item: TrashInstance, offsetScale = 0.72) {
     const forwardX = -Math.sin(this.yaw);
     const forwardZ = -Math.cos(this.yaw);
-    let dropX = this.playerPos.x + forwardX * 0.72;
-    let dropZ = this.playerPos.z + forwardZ * 0.72;
-    if (this.playerPos.z <= 2.8) {
-      dropX = THREE.MathUtils.clamp(dropX, -2.05, 2.05);
-      dropZ = THREE.MathUtils.clamp(dropZ, -2.45, 2.55);
-    } else {
-      dropX = THREE.MathUtils.clamp(dropX, -4.8, 4.8);
-      dropZ = THREE.MathUtils.clamp(dropZ, 3.02, 5.55);
-    }
+    const [dropX, dropZ] = this.clampDropPoint(
+      this.playerPos.x + forwardX * offsetScale + (Math.random() - 0.5) * 0.12,
+      this.playerPos.z + forwardZ * offsetScale + (Math.random() - 0.5) * 0.12,
+    );
 
     this.releaseItemHandGroup(item);
     item.state = 'pile';
-    item.pos.set(dropX, Math.max(this.playerFeetY + 0.65, 0.55), dropZ);
+    item.pos.set(dropX, Math.max(this.playerFeetY + 0.52, 0.45), dropZ);
     item.vel.set(0, -0.5, 0);
     item.scaleCurrent = 1;
     this.addToSpatialGrid(item);
@@ -1627,33 +2614,52 @@ export class CleaningGameEngine {
     this.emitHud();
   }
 
+  private dropValuableToFloor(val: ValuableInstance) {
+    const forwardX = -Math.sin(this.yaw);
+    const forwardZ = -Math.cos(this.yaw);
+    const [dx, dz] = this.clampDropPoint(
+      this.playerPos.x + forwardX * 0.68,
+      this.playerPos.z + forwardZ * 0.68,
+    );
+    const aptY = this.apartment.getApartmentSupportY(dx, dz, this.playerFeetY + 0.25, 0.1);
+    const furnY = this.getFurnitureSurfaceY(dx, dz, 0.1, aptY) ?? aptY;
+    const dy = Math.max(aptY, furnY);
+
+    this.scene.add(val.mesh);
+    val.state = 'world';
+    val.pos.set(dx, dy + 0.015, dz);
+    val.mesh.position.copy(val.pos);
+    val.mesh.rotation.set(0, val.baseRotY, 0);
+    val.mesh.scale.setScalar(1.0);
+    this.emitHud();
+  }
+
   private dropStackedItemToFloor() {
     if (this.heldItems.length === 0) return;
     const idx = Math.min(this.activeHandIndex, this.heldItems.length - 1);
-    const item = this.heldItems.splice(idx, 1)[0];
+    const entry = this.heldItems.splice(idx, 1)[0];
     this.activeHandIndex = Math.max(0, Math.min(this.activeHandIndex, this.heldItems.length - 1));
-    this.dropTrashToFloor(item);
+    if (entry.entryType === 'trash') {
+      this.dropTrashToFloor(entry.item);
+    } else {
+      this.dropValuableToFloor(entry.item);
+    }
   }
 
   private dropGokijetToWorld() {
     const forwardX = -Math.sin(this.yaw);
     const forwardZ = -Math.cos(this.yaw);
-    let dx = this.playerPos.x + forwardX * 0.68;
-    let dz = this.playerPos.z + forwardZ * 0.68;
-    if (this.playerPos.z <= 2.8) {
-      dx = THREE.MathUtils.clamp(dx, -2.05, 2.05);
-      dz = THREE.MathUtils.clamp(dz, -2.45, 2.55);
-    } else {
-      dx = THREE.MathUtils.clamp(dx, -4.8, 4.8);
-      dz = THREE.MathUtils.clamp(dz, 3.04, 5.55);
-    }
-    // Rest cleanly on crate if dropped near outdoor crate, else on floor/support height
+    const [dx, dz] = this.clampDropPoint(
+      this.playerPos.x + forwardX * 0.68,
+      this.playerPos.z + forwardZ * 0.68,
+    );
     let dy = 0;
     if (Math.abs(dx - -1.12) < 0.34 && Math.abs(dz - 3.28) < 0.3) {
       dy = 0.34;
     } else {
-      const furnY = this.getFurnitureSurfaceY(dx, dz, 0.08);
-      dy = furnY ?? 0;
+      const aptY = this.apartment.getApartmentSupportY(dx, dz, this.playerFeetY + 0.25, 0.08);
+      const furnY = this.getFurnitureSurfaceY(dx, dz, 0.08, aptY) ?? aptY;
+      dy = Math.max(aptY, furnY);
     }
 
     this.scene.add(this.gokijet.group);
@@ -1667,8 +2673,9 @@ export class CleaningGameEngine {
   private checkStageClear() {
     if (this.phase !== 'playing') return;
     const roachesLeft = this.roaches.filter((r) => r.state === 'alive').length;
-    if (this.clearedItems >= this.actualTotalItems && roachesLeft === 0) {
-      // Seal any remaining partial bags on stage clear!
+    const valuablesLeft = this.valuables.filter((v) => v.state !== 'recovered').length;
+
+    if (this.clearedItems >= this.actualTotalItems && roachesLeft === 0 && valuablesLeft === 0) {
       for (const cat of this.stage.activeCategories) {
         const remVol = this.binFillVolume.get(cat) ?? 0;
         if (remVol > 0) {
@@ -1679,6 +2686,8 @@ export class CleaningGameEngine {
       }
       this.phase = 'cleared';
       this.isSpraying = false;
+      this.openingBag = null;
+      this.bagOpenProgress = 0;
       if (document.pointerLockElement === this.renderer.domElement) {
         document.exitPointerLock?.();
       }
@@ -1686,8 +2695,15 @@ export class CleaningGameEngine {
       this.spawnBurst(this.playerPos.x, this.playerPos.y, this.playerPos.z - 1, 0xfacc15, 22);
       this.pushFeedback(
         'bag_full',
-        '完全清掃完了！ゴミもゴキブリも一掃しました！',
+        '完全清掃完了！ゴミ・探し物・ゴキブリすべて完璧！',
         '獲得したスキルポイントで次の案件に向けて強化しよう',
+      );
+      this.emitHud();
+    } else if (this.clearedItems >= this.actualTotalItems && valuablesLeft > 0) {
+      this.pushFeedback(
+        'valuable',
+        `ゴミ分別完了！残り探し物 ${valuablesLeft}個 を回収BOXへ！`,
+        'ドア外の「拾い物回収BOX」に入れると清掃完了になります',
       );
       this.emitHud();
     } else if (this.clearedItems >= this.actualTotalItems && roachesLeft > 0) {
@@ -1702,8 +2718,9 @@ export class CleaningGameEngine {
 
   private resolveItemArrival(item: TrashInstance) {
     const bin = item.flyTargetBin!;
+    const creditBin = item.flyCreditBin ?? bin;
     const binPos = this.stationPositions.get(bin)!;
-    const station = this.stations.get(bin)!;
+    const creditStation = this.stations.get(creditBin) ?? this.stations.get(bin)!;
 
     if (item.flyIsCorrect) {
       item.state = 'sorted';
@@ -1717,44 +2734,28 @@ export class CleaningGameEngine {
       if (this.combo > this.maxCombo) this.maxCombo = this.combo;
 
       this.sound.playCorrect(this.combo);
-      this.spawnBurst(binPos.x, 0.84, binPos.z, CATEGORY_META[bin].colorNum, 10);
+      this.spawnBurst(binPos.x, 0.84, binPos.z, CATEGORY_META[creditBin].colorNum, 10);
+      this.triggerSortPopup('success');
 
-      // Volume-based swelling! Larger trash swells the bag significantly more
-      const prevVol = this.binFillVolume.get(bin) ?? 0;
+      const prevVol = this.binFillVolume.get(creditBin) ?? 0;
       let nextVol = prevVol + item.def.volume;
-      let sealedThisDrop = false;
 
       while (nextVol >= BAG_VOLUME_CAPACITY) {
         nextVol -= BAG_VOLUME_CAPACITY;
-        this.sealBagAndAwardSp(bin);
-        sealedThisDrop = true;
+        this.sealBagAndAwardSp(creditBin);
       }
-      this.binFillVolume.set(bin, nextVol);
-      station.setFillRatio(nextVol / BAG_VOLUME_CAPACITY);
+      this.binFillVolume.set(creditBin, nextVol);
+      creditStation.setFillRatio(nextVol / BAG_VOLUME_CAPACITY);
 
       if (this.clearedItems >= this.actualTotalItems) {
         this.checkStageClear();
-      } else if (!sealedThisDrop) {
-        const meta = CATEGORY_META[bin];
-        this.pushFeedback(
-          'correct',
-          `${item.def.nameJa}（${item.def.sizeLabelJa}）→ ${meta.shortJa} OK`,
-          `ゴミ袋容量 ${Math.round(nextVol)}% · コンボ ${this.combo}`,
-        );
       }
     } else {
-      // Wrong category -> bounce out onto corridor floor in front of bin & show clear reason
       this.combo = 0;
       this.mistakeCount += 1;
       this.sound.playWrong();
       this.spawnBurst(binPos.x, 0.84, binPos.z, 0xef4444, 8);
-
-      const correctMeta = CATEGORY_META[item.effectiveCategory];
-      this.pushFeedback(
-        'wrong',
-        `分別ミス：${item.def.nameJa} は「${correctMeta.nameJa}」です`,
-        item.def.reasonJa,
-      );
+      this.triggerSortPopup('miss');
 
       item.state = 'bouncing_back';
       item.flyStart.copy(item.pos);
@@ -1767,6 +2768,12 @@ export class CleaningGameEngine {
     }
 
     this.emitHud();
+  }
+
+  private triggerSortPopup(kind: 'success' | 'miss') {
+    this.sortPopupCounter += 1;
+    this.sortPopup = { id: this.sortPopupCounter, kind };
+    this.sortPopupTimer = 0.9;
   }
 
   private sealBagAndAwardSp(category: TrashCategory, grantSp = true) {
@@ -1791,7 +2798,6 @@ export class CleaningGameEngine {
     this.scene.add(bagMesh);
     this.sealedBags.push(bagMesh);
 
-    // Stack sealed bags neatly along the exterior wall left of the entrance door
     const idx = this.totalBagsSealed - 1;
     const col = idx % 5;
     const layer = Math.floor(idx / 5);
@@ -1800,14 +2806,6 @@ export class CleaningGameEngine {
 
     this.sound.playBagSealed();
     this.spawnBurst(start.x, 0.85, start.z, 0xfacc15, 14);
-
-    if (spGain > 0) {
-      this.pushFeedback(
-        'bag_full',
-        `${CATEGORY_META[category].shortJa}ゴミ袋が満タン！ +${spGain} スキルポイント獲得`,
-        'Tabキーまたは右上の「スキル」から便利機能を解放できます',
-      );
-    }
   }
 
   private spawnBurst(x: number, y: number, z: number, hexColor: number, count: number) {
@@ -1835,10 +2833,11 @@ export class CleaningGameEngine {
   private pushFeedback(type: FeedbackToast['type'], message: string, subMessage?: string) {
     this.feedbackCounter += 1;
     this.feedback = { id: this.feedbackCounter, type, message, subMessage };
-    this.feedbackTimer = type === 'wrong' || type === 'bag_full' ? 3.5 : 2.1;
+    this.feedbackTimer =
+      type === 'wrong' || type === 'bag_full' || type === 'valuable' ? 3.2 : 2.1;
   }
 
-  // === Input Events (First-Person Pointer Lock + Right-Click Pickup + Bin Drop) ===
+  // === Input Events ===
   private bindEvents() {
     const dom = this.renderer.domElement;
     dom.addEventListener('contextmenu', this.handleContextMenu);
@@ -1867,20 +2866,64 @@ export class CleaningGameEngine {
   };
 
   private handleMouseDown = (e: MouseEvent) => {
-    if (this.phase === 'title' || this.uiModalOpen) return;
+    if (this.phase === 'title' || this.phase === 'gameover' || this.uiModalOpen) return;
 
-    // Left-Click Hold: Open/close door, or grab & hold trash/Gokijet (or click bin with stacked items to drop!)
+    const handsFree = !this.holdingTrash && !this.holdingValuable && !this.holdingGokijet;
+
     if (e.button === 0) {
       if (this.phase === 'playing') {
         this.updateCrosshairTarget();
-        if (this.lookedDoor && !this.holdingTrash && !this.holdingGokijet) {
-          this.toggleEntranceDoor();
-        } else if (this.lookedGokijet && !this.holdingTrash && !this.holdingGokijet) {
-          this.holdGokijet();
-        } else if (this.lookedTrash && !this.holdingTrash && !this.holdingGokijet) {
-          this.holdLookedTrash();
-        } else if (this.lookedBin && !this.holdingTrash && !this.holdingGokijet && this.heldItems.length > 0) {
-          this.tryDropStackedIntoBin(this.lookedBin);
+
+        // While holding trash/valuable: second LMB click stacks it cleanly (or drops into bin/box if stack is full)
+        if (this.holdingTrash || this.holdingValuable) {
+          const capacity = getCarryCapacity(this.skills);
+          if (this.heldItems.length < capacity) {
+            this.stackHoldingTrash();
+          } else if (this.holdingTrash && this.lookedBin) {
+            const item = this.holdingTrash;
+            this.holdingTrash = null;
+            this.clearHoldThought();
+            this.tryDropSpecificTrashIntoBin(item, this.lookedBin);
+          } else if (this.holdingValuable && this.lookedKeepsakeBox) {
+            const val = this.holdingValuable;
+            this.holdingValuable = null;
+            this.clearHoldThought();
+            this.tryDropValuableIntoKeepsakeBox(val);
+          } else {
+            this.stackHoldingTrash();
+          }
+        } else if (this.holdingGokijet) {
+          if (this.lookedDoor) {
+            this.toggleEntranceDoor();
+          } else if (this.lookedInteriorDoor) {
+            this.toggleInteriorDoor(this.lookedInteriorDoor);
+          } else {
+            this.holdingGokijet = false;
+            this.isSpraying = false;
+            this.dropGokijetToWorld();
+          }
+        } else if (handsFree) {
+          if (this.lookedDoor) {
+            this.toggleEntranceDoor();
+          } else if (this.lookedInteriorDoor) {
+            this.toggleInteriorDoor(this.lookedInteriorDoor);
+          } else if (this.lookedStuffedBag && !this.lookedStuffedBag.opened) {
+            this.openingBag = this.lookedStuffedBag;
+            this.bagOpenProgress = 0;
+            this.bagRustleAcc = 0;
+            this.sound.playBagRustle();
+            this.emitHud();
+          } else if (this.lookedValuable) {
+            this.holdLookedValuable();
+          } else if (this.lookedGokijet) {
+            this.holdGokijet();
+          } else if (this.lookedTrash) {
+            this.holdLookedTrash();
+          } else if (this.lookedKeepsakeBox && this.heldItems.length > 0) {
+            this.tryDropStackedIntoKeepsakeBox();
+          } else if (this.lookedBin && this.heldItems.length > 0) {
+            this.tryDropStackedIntoBin(this.lookedBin);
+          }
         }
       }
       if (!this.isPointerLocked) {
@@ -1893,25 +2936,23 @@ export class CleaningGameEngine {
       return;
     }
 
-    // Right-Click: While holding trash -> STACK! While holding Gokijet -> SPRAY!
     if (e.button === 2 && this.phase === 'playing') {
       e.preventDefault();
       if (this.holdingGokijet) {
         this.isSpraying = true;
         this.emitHud();
-      } else if (this.holdingTrash) {
-        this.stackHoldingTrash();
-      } else {
-        this.updateCrosshairTarget();
-        if (this.lookedBin && this.heldItems.length > 0) {
-          this.tryDropStackedIntoBin(this.lookedBin);
-        }
+      } else if (this.holdingTrash || this.holdingValuable) {
+        // Throw actively held item forward along camera aim!
+        this.throwHoldingItem();
+      } else if (this.heldItems.length > 0) {
+        // Empty-handed RMB: pop last stacked item into active Hold (rapid RMB = pop & throw chain!)
+        this.popLastStackedToHold();
       }
     }
   };
 
   private handleMouseMove = (e: MouseEvent) => {
-    if (this.phase === 'title' || this.uiModalOpen) return;
+    if (this.phase === 'title' || this.phase === 'gameover' || this.uiModalOpen) return;
 
     if (this.isPointerLocked) {
       const sens = 0.0022;
@@ -1932,24 +2973,13 @@ export class CleaningGameEngine {
   };
 
   private handleMouseUp = (e: MouseEvent) => {
-    // Releasing Left-Click drops the currently held item (into bin if aiming at bin, else floor!)
     if (e.button === 0) {
       this.isDragLooking = false;
-      this.isSpraying = false;
-      if (this.phase === 'playing') {
-        if (this.holdingTrash) {
-          this.updateCrosshairTarget();
-          const item = this.holdingTrash;
-          this.holdingTrash = null;
-          if (this.lookedBin) {
-            this.tryDropSpecificTrashIntoBin(item, this.lookedBin);
-          } else {
-            this.dropTrashToFloor(item);
-          }
-        } else if (this.holdingGokijet) {
-          this.holdingGokijet = false;
-          this.dropGokijetToWorld();
-        }
+      if (this.openingBag) {
+        this.openingBag.mesh.scale.setScalar(1);
+        this.openingBag = null;
+        this.bagOpenProgress = 0;
+        this.emitHud();
       }
     }
     if (e.button === 2) {
@@ -1970,15 +3000,15 @@ export class CleaningGameEngine {
     if (this.uiModalOpen) return;
     this.keysPressed.add(e.code);
 
-    if (this.phase === 'title') return;
+    if (this.phase === 'title' || this.phase === 'gameover') return;
 
-    // Shift: Toggle Headlamp ON / OFF
-    if ((e.code === 'ShiftLeft' || e.code === 'ShiftRight') && !e.repeat) {
+    // R key (or Shift): Toggle Headlamp ON / OFF
+    if ((e.code === 'KeyR' || e.code === 'ShiftLeft' || e.code === 'ShiftRight') && !e.repeat) {
       this.toggleHeadlamp();
       return;
     }
 
-    // Space: Jump (climb onto trash mountains!)
+    // Space: Jump (climb onto trash mountains & loft stairs!)
     if (e.code === 'Space') {
       e.preventDefault();
       if (this.isGrounded) {
@@ -1991,11 +3021,25 @@ export class CleaningGameEngine {
 
     if (this.phase !== 'playing') return;
 
+    // 1 - 9 Keys: Activate Timed Skills (with Duration & Cooldown)
+    if (!e.repeat && /^Digit[1-9]$/.test(e.code)) {
+      const idx = Number(e.code.replace('Digit', '')) - 1;
+      const skillId = ACTIVE_SKILL_ORDER[idx];
+      if (skillId) {
+        this.activateSkill(skillId);
+      }
+      return;
+    }
+
     if (e.code === 'KeyQ') {
       this.selectHandSlot(this.activeHandIndex - 1);
     } else if (e.code === 'KeyE') {
       if (this.lookedDoor) {
         this.toggleEntranceDoor();
+      } else if (this.lookedInteriorDoor) {
+        this.toggleInteriorDoor(this.lookedInteriorDoor);
+      } else if (this.lookedKeepsakeBox && this.heldItems.length > 0) {
+        this.tryDropStackedIntoKeepsakeBox();
       } else if (this.lookedBin && this.heldItems.length > 0) {
         this.tryDropStackedIntoBin(this.lookedBin);
       } else {
@@ -2003,11 +3047,6 @@ export class CleaningGameEngine {
       }
     } else if (e.code === 'KeyG') {
       this.dropStackedItemToFloor();
-    } else if (e.code.startsWith('Digit')) {
-      const n = Number(e.code.replace('Digit', '')) - 1;
-      if (n >= 0 && n < this.heldItems.length) {
-        this.selectHandSlot(n);
-      }
     }
   };
 
@@ -2044,10 +3083,14 @@ export class CleaningGameEngine {
   private updateCrosshairTarget() {
     if (this.phase !== 'playing') {
       this.lookedTrash = null;
+      this.lookedStuffedBag = null;
+      this.lookedValuable = null;
+      this.lookedKeepsakeBox = false;
       this.lookedBin = null;
       this.lookedGokijet = false;
       this.lookedRoach = null;
       this.lookedDoor = false;
+      this.lookedInteriorDoor = null;
       return;
     }
 
@@ -2058,37 +3101,71 @@ export class CleaningGameEngine {
     let bestDist = Infinity;
     let nextBin: TrashCategory | null = null;
     let nextTrash: TrashInstance | null = null;
+    let nextBag: StuffedBagInstance | null = null;
+    let nextValuable: ValuableInstance | null = null;
+    let nextKeepsakeBox = false;
     let nextGokijet = false;
     let nextRoach: RoachInstance | null = null;
     let nextDoor = false;
+    let nextInteriorDoor: InteractiveInteriorDoor | null = null;
 
-    // 0. Check interactive entrance door FIRST (also occludes interior trash/roaches while closed!)
+    const resetNonWinner = () => {
+      nextBin = null;
+      nextTrash = null;
+      nextBag = null;
+      nextValuable = null;
+      nextKeepsakeBox = false;
+      nextGokijet = false;
+      nextRoach = null;
+      nextDoor = false;
+      nextInteriorDoor = null;
+    };
+
+    // 0A. Entrance Door (also occludes interior items when closed!)
     const doorHits = this.raycaster.intersectObjects(this.apartment.doorHitMeshes, false);
     if (doorHits.length > 0 && doorHits[0].distance < bestDist) {
       bestDist = doorHits[0].distance;
+      resetNonWinner();
       nextDoor = true;
     }
 
-    // 1. Check outdoor sorting bins
+    // 0B. Interior Room Doors (Oshiire Fusuma, Bathroom, Toilet)
+    for (const idoor of this.apartment.interiorDoors) {
+      const hits = this.raycaster.intersectObjects(idoor.hitMeshes, false);
+      if (hits.length > 0 && hits[0].distance < bestDist) {
+        bestDist = hits[0].distance;
+        resetNonWinner();
+        nextInteriorDoor = idoor;
+      }
+    }
+
+    // 1. Outdoor sorting bins
     const binHits = this.raycaster.intersectObjects(this.binProxies, false);
     if (binHits.length > 0 && binHits[0].distance < bestDist) {
       bestDist = binHits[0].distance;
+      resetNonWinner();
       nextBin = binHits[0].object.userData.binCategory as TrashCategory;
-      nextDoor = false;
     }
 
-    // 2. Check outdoor Gokijet spray can (if not already holding it)
+    // 1B. Outdoor Keepsake Recovery Box (拾い物回収BOX)
+    const boxHits = this.raycaster.intersectObjects(this.apartment.keepsakeBoxProxies, false);
+    if (boxHits.length > 0 && boxHits[0].distance < bestDist) {
+      bestDist = boxHits[0].distance;
+      resetNonWinner();
+      nextKeepsakeBox = true;
+    }
+
+    // 2. Outdoor Gokijet spray can
     if (!this.holdingGokijet) {
       const gokiHits = this.raycaster.intersectObjects(this.gokijetMeshes, false);
       if (gokiHits.length > 0 && gokiHits[0].distance < bestDist) {
         bestDist = gokiHits[0].distance;
+        resetNonWinner();
         nextGokijet = true;
-        nextBin = null;
-        nextDoor = false;
       }
     }
 
-    // 3. Check living stylized cockroaches (only reachable if closer than closed door)
+    // 3. Living cockroaches
     const roachHits = this.raycaster.intersectObjects(this.roachMeshes, false);
     for (const h of roachHits) {
       if (h.distance >= bestDist) break;
@@ -2097,16 +3174,50 @@ export class CleaningGameEngine {
       const r = this.roaches[rid];
       if (r && r.state === 'alive') {
         bestDist = h.distance;
+        resetNonWinner();
         nextRoach = r;
-        nextBin = null;
-        nextGokijet = false;
-        nextDoor = false;
         break;
       }
     }
 
-    // 4. Spatial-grid exact Box3 raycast against nearby trash ONLY (~0.02ms even with 1,200 items!)
-    if (!this.holdingTrash && !this.holdingGokijet) {
+    const handsFree = !this.holdingTrash && !this.holdingValuable && !this.holdingGokijet;
+
+    // 4. Room-Owner Lost Valuables
+    if (handsFree && this.valuableHitMeshes.length > 0) {
+      const valHits = this.raycaster.intersectObjects(this.valuableHitMeshes, false);
+      for (const h of valHits) {
+        if (h.distance >= bestDist) break;
+        const vid = h.object.userData.valuableId as number | undefined;
+        if (vid === undefined) continue;
+        const v = this.valuables[vid];
+        if (v && v.state === 'world') {
+          bestDist = h.distance;
+          resetNonWinner();
+          nextValuable = v;
+          break;
+        }
+      }
+    }
+
+    // 5. Stuffed Tied Garbage Bags
+    if (handsFree && this.stuffedBagHitMeshes.length > 0) {
+      const bagHits = this.raycaster.intersectObjects(this.stuffedBagHitMeshes, false);
+      for (const h of bagHits) {
+        if (h.distance >= bestDist) break;
+        const bid = h.object.userData.stuffedBagId as number | undefined;
+        if (bid === undefined) continue;
+        const b = this.stuffedBags[bid];
+        if (b && !b.opened) {
+          bestDist = h.distance;
+          resetNonWinner();
+          nextBag = b;
+          break;
+        }
+      }
+    }
+
+    // 6. Spatial-grid exact Box3 raycast against nearby loose trash
+    if (handsFree) {
       const ray = this.raycaster.ray;
       const queryR = reach + 0.55;
       const nearby = this.querySpatialGrid(
@@ -2127,11 +3238,8 @@ export class CleaningGameEngine {
           const d = this.camera.position.distanceTo(hit);
           if (d <= reach && d < bestDist) {
             bestDist = d;
+            resetNonWinner();
             nextTrash = item;
-            nextBin = null;
-            nextGokijet = false;
-            nextRoach = null;
-            nextDoor = false;
           }
         }
       }
@@ -2140,18 +3248,25 @@ export class CleaningGameEngine {
     const prevTrash = this.lookedTrash;
     const changed =
       nextTrash !== this.lookedTrash ||
+      nextBag !== this.lookedStuffedBag ||
+      nextValuable !== this.lookedValuable ||
+      nextKeepsakeBox !== this.lookedKeepsakeBox ||
       nextBin !== this.lookedBin ||
       nextGokijet !== this.lookedGokijet ||
       nextRoach !== this.lookedRoach ||
-      nextDoor !== this.lookedDoor;
+      nextDoor !== this.lookedDoor ||
+      nextInteriorDoor !== this.lookedInteriorDoor;
 
     this.lookedTrash = nextTrash;
+    this.lookedStuffedBag = nextBag;
+    this.lookedValuable = nextValuable;
+    this.lookedKeepsakeBox = nextKeepsakeBox;
     this.lookedBin = nextBin;
     this.lookedGokijet = nextGokijet;
     this.lookedRoach = nextRoach;
     this.lookedDoor = nextDoor;
+    this.lookedInteriorDoor = nextInteriorDoor;
 
-    // Wake previous and newly hovered trash items for smooth hover lift/scale on their InstancedMesh
     if (prevTrash !== nextTrash) {
       if (prevTrash && prevTrash.state === 'pile') this.activeTrashItems.add(prevTrash);
       if (nextTrash && nextTrash.state === 'pile') this.activeTrashItems.add(nextTrash);
@@ -2166,13 +3281,16 @@ export class CleaningGameEngine {
     }
   }
 
-  // === Main Animation Loop ===
+  // === Main Animation Loop (Modern performance.now() timing — zero deprecated THREE.Clock) ===
   private startLoop() {
-    this.clock.start();
+    this.loopStartMs = performance.now();
+    this.lastFrameMs = this.loopStartMs;
     const tick = () => {
       if (this.disposed) return;
-      const dt = Math.min(this.clock.getDelta(), 0.05);
-      const elapsed = this.clock.getElapsedTime();
+      const now = performance.now();
+      const dt = Math.min(Math.max((now - this.lastFrameMs) / 1000, 0), 0.05);
+      this.lastFrameMs = now;
+      const elapsed = (now - this.loopStartMs) / 1000;
 
       this.updateSimulation(dt, elapsed);
       this.renderer.render(this.scene, this.camera);
@@ -2204,9 +3322,50 @@ export class CleaningGameEngine {
   }
 
   private updateSimulation(dt: number, elapsed: number) {
-    // 1. Timer & feedback fade
+    // 1. Timer, Active Skill Duration/Cooldowns & feedback fade
     if (this.phase === 'playing' && !this.uiModalOpen) {
       this.elapsedSec += dt;
+
+      let skillStateChanged = false;
+      for (const sid of ACTIVE_SKILL_ORDER) {
+        const timer = this.skillTimers[sid];
+        if (timer.activeRem > 0) {
+          timer.activeRem -= dt;
+          if (timer.activeRem <= 0) {
+            timer.activeRem = 0;
+            const lv = this.skills[sid];
+            const spec = ACTIVE_SKILL_SPECS[sid][lv];
+            timer.cooldownRem = spec?.cooldownSec ?? 12;
+            skillStateChanged = true;
+
+            if (sid === 'colorSense') {
+              this.applyColorSenseVisuals();
+            } else if (sid === 'magnet') {
+              this.magnetTargetCategory = null;
+              // Gently drop any items still mid-suction back into pile
+              for (const item of Array.from(this.activeTrashItems)) {
+                if (item.state === 'magnet_pulling') {
+                  this.releaseItemHandGroup(item);
+                  item.state = 'pile';
+                  item.vel.set(0, -0.4, 0);
+                  item.scaleCurrent = 1;
+                  this.addToSpatialGrid(item);
+                  this.recalculatePileSupportsNear(item.pos.x, item.pos.z, 0.7);
+                  this.syncItemInstanceTransform(item, true);
+                }
+              }
+            }
+          }
+        } else if (timer.cooldownRem > 0) {
+          timer.cooldownRem = Math.max(0, timer.cooldownRem - dt);
+          if (timer.cooldownRem === 0) {
+            skillStateChanged = true;
+          }
+        }
+      }
+      if (skillStateChanged) {
+        this.emitHud();
+      }
     }
 
     if (this.feedback && this.feedbackTimer > 0) {
@@ -2217,11 +3376,40 @@ export class CleaningGameEngine {
       }
     }
 
-    // 2. Title screen view standing outside in front of the closed apartment door 203
+    if (this.sortPopup && this.sortPopupTimer > 0) {
+      this.sortPopupTimer -= dt;
+      if (this.sortPopupTimer <= 0) {
+        this.sortPopup = null;
+        this.emitHud();
+      }
+    }
+
+    // 1B. Outdoor 3D Rain Streaks Animation
+    if (this.rainLines.visible) {
+      const fallSpeed = this.stage.weather === 'heavy_rain' ? 11.5 : 8.2;
+      const driftX = 0.55;
+      for (let i = 0; i < this.rainDropCount; i++) {
+        const base = i * 6;
+        this.rainPositions[base] += driftX * dt;
+        this.rainPositions[base + 1] -= fallSpeed * dt;
+        this.rainPositions[base + 3] += driftX * dt;
+        this.rainPositions[base + 4] -= fallSpeed * dt;
+        if (this.rainPositions[base + 1] < -0.2) {
+          this.resetRainDrop(i, false);
+        }
+      }
+      const posAttr = this.rainLines.geometry.getAttribute('position') as THREE.BufferAttribute;
+      posAttr.needsUpdate = true;
+    }
+
+    // 2. Camera & Movement
     if (this.phase === 'title') {
       this.playerPos.set(-0.2 + Math.sin(elapsed * 0.25) * 0.28, 1.54, 4.08);
       this.yaw = Math.sin(elapsed * 0.25) * 0.1;
       this.pitch = 0.01;
+      this.handsRoot.visible = false;
+      this.applyCameraTransform();
+    } else if (this.phase === 'gameover') {
       this.handsRoot.visible = false;
       this.applyCameraTransform();
     } else {
@@ -2233,27 +3421,146 @@ export class CleaningGameEngine {
         this.lastRaycastMs = nowMs;
         this.updateCrosshairTarget();
       }
-      if (nowMs - this.lastHudEmitMs > 260 && this.phase === 'playing') {
+      const hasAnimatingGauge =
+        this.openingBag !== null ||
+        ACTIVE_SKILL_ORDER.some(
+          (sid) =>
+            this.skillTimers[sid].activeRem > 0 || this.skillTimers[sid].cooldownRem > 0,
+        );
+      const hudIntervalMs = hasAnimatingGauge ? 30 : 220;
+      if (nowMs - this.lastHudEmitMs > hudIntervalMs && this.phase === 'playing') {
         this.lastHudEmitMs = nowMs;
         this.emitHud();
       }
     }
 
-    // 3. Entrance door smooth swing, swaying curtains, door spill light & headlamp
+    // 3. Entrance door, interior doors (Oshiire Fusuma, Bath, Toilet), curtains, lights
     const targetDoor = this.doorOpen ? 1 : 0;
     this.doorOpenProgress = THREE.MathUtils.damp(this.doorOpenProgress, targetDoor, 7.5, dt);
     this.apartment.setDoorOpenProgress(this.doorOpenProgress);
-    this.doorSpillLight.intensity = THREE.MathUtils.lerp(0.08, 1.15, this.doorOpenProgress);
+    this.doorSpillLight.intensity = THREE.MathUtils.lerp(
+      0.03,
+      this.doorSpillMaxIntensity,
+      this.doorOpenProgress,
+    );
+
+    for (const idoor of this.apartment.interiorDoors) {
+      const target = idoor.open ? 1 : 0;
+      if (Math.abs(idoor.progress - target) > 0.001) {
+        idoor.progress = THREE.MathUtils.damp(idoor.progress, target, 9.5, dt);
+        if (Math.abs(idoor.progress - target) <= 0.002) idoor.progress = target;
+        idoor.applyProgress(idoor.progress);
+      }
+    }
 
     this.apartment.curtainLeft.rotation.y = Math.sin(elapsed * 1.1) * 0.06;
     this.apartment.curtainRight.rotation.y = -Math.sin(elapsed * 1.1 + 0.6) * 0.06;
 
-    const targetSpot = this.headlampOn ? 5.8 : 0;
-    const targetFill = this.headlampOn ? 1.05 : 0;
+    const targetSpot = this.headlampOn ? 7.4 : 0;
+    const targetFill = this.headlampOn ? 1.35 : 0;
     this.headlampSpot.intensity = THREE.MathUtils.damp(this.headlampSpot.intensity, targetSpot, 18, dt);
     this.headlampFill.intensity = THREE.MathUtils.damp(this.headlampFill.intensity, targetFill, 18, dt);
 
-    // 4. Throttled spatial floor grime fade (~4Hz instead of 60Hz O(N))
+    // 3B. Stuffed Garbage Bag Hold-to-Open Gauge (loose vs tight open duration!)
+    if (this.openingBag && this.phase === 'playing' && !this.uiModalOpen) {
+      const bag = this.openingBag;
+      const reach = getInteractReach(this.skills);
+      const dist = this.camera.position.distanceTo(bag.pos);
+      if (bag.opened || dist > reach + 0.65) {
+        bag.mesh.scale.setScalar(1);
+        this.openingBag = null;
+        this.bagOpenProgress = 0;
+        this.emitHud();
+      } else {
+        this.bagOpenProgress = Math.min(1, this.bagOpenProgress + dt / bag.openDurationSec);
+        this.bagRustleAcc += dt;
+        if (this.bagRustleAcc >= 0.24) {
+          this.bagRustleAcc = 0;
+          this.sound.playBagRustle();
+        }
+        const bulge = 1 + Math.sin(elapsed * 26) * 0.045 + this.bagOpenProgress * 0.09;
+        bag.mesh.scale.set(bulge, 1 / Math.sqrt(bulge), bulge);
+        bag.mesh.rotation.y = bag.baseRotY + Math.sin(elapsed * 32) * 0.06;
+        if (this.bagOpenProgress >= 1) {
+          this.ripOpenStuffedBag(bag);
+        }
+      }
+    }
+
+    // 3C. Magnet Active Skill — Same-Category Vacuum Suction (Max 2m radius, 2->4->6 items)!
+    if (
+      this.phase === 'playing' &&
+      !this.uiModalOpen &&
+      this.skillTimers.magnet.activeRem > 0
+    ) {
+      // Priority: Held item > Front stacked item > Existing/Nearest item
+      const liveTarget = this.resolveMagnetTargetCategory(false);
+      if (liveTarget) {
+        this.magnetTargetCategory = liveTarget;
+      } else if (!this.magnetTargetCategory) {
+        this.magnetTargetCategory = this.resolveMagnetTargetCategory(true);
+      }
+
+      this.magnetScanAcc += dt;
+      if (this.magnetScanAcc >= 0.12 && this.magnetTargetCategory) {
+        this.magnetScanAcc = 0;
+        const maxPull = getMagnetMaxPullCount(this.skills);
+        const pullRadius = getMagnetPullRadius(this.skills);
+        const pullRadiusSq = pullRadius * pullRadius;
+
+        let pullingCount = 0;
+        for (const it of this.activeTrashItems) {
+          if (it.state === 'magnet_pulling') pullingCount += 1;
+        }
+        if (pullingCount < maxPull) {
+          const refX = this.playerPos.x;
+          const refY = this.playerFeetY + 0.55;
+          const refZ = this.playerPos.z;
+          const nearby = this.querySpatialGrid(
+            refX - pullRadius,
+            refX + pullRadius,
+            refZ - pullRadius,
+            refZ + pullRadius,
+          );
+          const candidates = nearby
+            .filter((it) => {
+              if (it.state !== 'pile' || it.effectiveCategory !== this.magnetTargetCategory) {
+                return false;
+              }
+              const dx = it.pos.x - refX;
+              const dy = it.pos.y - refY;
+              const dz = it.pos.z - refZ;
+              const distXZ = Math.hypot(dx, dz);
+              if (distXZ <= 0.68) return false;
+              return dx * dx + dy * dy + dz * dz <= pullRadiusSq;
+            })
+            .sort(
+              (a, b) =>
+                a.pos.distanceToSquared(this.playerPos) - b.pos.distanceToSquared(this.playerPos),
+            );
+
+          for (const cand of candidates) {
+            if (pullingCount >= maxPull) break;
+            const px = cand.pos.x + cand.centerOffsetX;
+            const pz = cand.pos.z + cand.centerOffsetZ;
+            this.removeFromSpatialGrid(cand);
+            cand.state = 'magnet_pulling';
+            this.syncItemInstanceTransform(cand, true);
+
+            const handGrp = this.ensureItemHandGroup(cand);
+            this.scene.add(handGrp);
+            handGrp.position.copy(cand.pos);
+            handGrp.scale.setScalar(0.85);
+            this.activeTrashItems.add(cand);
+            this.recalculatePileSupportsNear(px, pz, 0.72);
+            this.sound.playMagnetZip();
+            pullingCount += 1;
+          }
+        }
+      }
+    }
+
+    // 4. Throttled spatial floor grime fade
     const nowGrimeMs = performance.now();
     if (nowGrimeMs - this.lastGrimeMs > 240) {
       this.lastGrimeMs = nowGrimeMs;
@@ -2276,10 +3583,22 @@ export class CleaningGameEngine {
       st.updateVisuals(dt);
     }
 
-    // 6. Active-Item-Only Simulation (Zero per-frame work for 1,200 sleeping items!)
+    // 6. Active-Item-Only Simulation
     if (this.activeTrashItems.size > 0) {
+      const pullSpeed = getMagnetPullSpeed(this.skills);
+      const forwardX = -Math.sin(this.yaw);
+      const forwardZ = -Math.cos(this.yaw);
+      const magnetTargetX = this.playerPos.x + forwardX * 0.42;
+      const magnetTargetZ = this.playerPos.z + forwardZ * 0.42;
+      const bounds = this.apartment.interiorBounds;
+
       for (const item of Array.from(this.activeTrashItems)) {
-        if (item.state === 'sorted' || item.state === 'holding' || item.state === 'in_hand') {
+        if (
+          item.state === 'sorted' ||
+          item.state === 'holding' ||
+          item.state === 'in_hand' ||
+          item.state === 'inside_bag'
+        ) {
           this.activeTrashItems.delete(item);
           continue;
         }
@@ -2294,7 +3613,6 @@ export class CleaningGameEngine {
               item.pos.y = item.supportY;
               item.vel.y = Math.abs(item.vel.y) > 1.2 ? -item.vel.y * 0.22 : 0;
             }
-            // Anti-stuck: if an avalanche item falls onto player's feet, gently slide it away
             const pdx = item.pos.x + item.centerOffsetX - this.playerPos.x;
             const pdz = item.pos.z + item.centerOffsetZ - this.playerPos.z;
             const minFallClear = PLAYER_RADIUS + Math.max(item.halfW, item.halfD) * 0.85;
@@ -2307,8 +3625,8 @@ export class CleaningGameEngine {
               const pDist = Math.sqrt(pDistSq);
               const push = (minFallClear - pDist) * 0.4;
               this.removeFromSpatialGrid(item);
-              item.pos.x = THREE.MathUtils.clamp(item.pos.x + (pdx / pDist) * push, -2.05, 2.05);
-              item.pos.z = THREE.MathUtils.clamp(item.pos.z + (pdz / pDist) * push, -2.45, 2.95);
+              item.pos.x = THREE.MathUtils.clamp(item.pos.x + (pdx / pDist) * push, bounds.minX + 0.16, bounds.maxX - 0.16);
+              item.pos.z = THREE.MathUtils.clamp(item.pos.z + (pdz / pDist) * push, bounds.minZ + 0.16, 2.95);
               this.addToSpatialGrid(item);
             }
           }
@@ -2322,6 +3640,119 @@ export class CleaningGameEngine {
           this.syncItemInstanceTransform(item, true);
 
           if (!movingY && scaleSettled && !isLooked) {
+            this.activeTrashItems.delete(item);
+          }
+        } else if (item.state === 'magnet_pulling') {
+          const handGrp = this.ensureItemHandGroup(item);
+          const dx = magnetTargetX - item.pos.x;
+          const dy = this.playerFeetY + 0.56 - item.pos.y;
+          const dz = magnetTargetZ - item.pos.z;
+          const dist = Math.hypot(dx, dy, dz);
+          const step = pullSpeed * dt;
+
+          if (dist <= Math.max(0.56, step)) {
+            // Suction ONLY gathers items cleanly near the player's feet (no auto-stacking!)
+            this.activeTrashItems.delete(item);
+            this.dropTrashToFloor(item, 0.56);
+          } else {
+            item.pos.x += (dx / dist) * step;
+            item.pos.y += (dy / dist) * step;
+            item.pos.z += (dz / dist) * step;
+            handGrp.position.copy(item.pos);
+            handGrp.rotation.y += dt * (1.8 + pullSpeed * 1.4);
+            handGrp.rotation.x += dt * (1.0 + pullSpeed * 0.9);
+            const sc = THREE.MathUtils.clamp(0.66 + dist * 0.12, 0.66, 0.94);
+            handGrp.scale.setScalar(sc);
+          }
+        } else if (item.state === 'thrown') {
+          const handGrp = this.ensureItemHandGroup(item);
+          item.vel.y -= 15.5 * dt;
+          item.pos.addScaledVector(item.vel, dt);
+
+          // Check collision with any outdoor sorting bin opening along flight path!
+          let caughtBin: TrashCategory | null = null;
+          if (item.pos.z > 3.9 && item.pos.y >= 0.12 && item.pos.y <= 1.32) {
+            for (const [cat, bp] of this.stationPositions.entries()) {
+              if (Math.hypot(item.pos.x - bp.x, item.pos.z - bp.z) < 0.58) {
+                caughtBin = cat;
+                break;
+              }
+            }
+          }
+
+          if (caughtBin) {
+            const autoSortActive = this.skillTimers.autoSort.activeRem > 0;
+            item.flyTargetBin = caughtBin;
+            item.flyCreditBin = autoSortActive ? item.effectiveCategory : caughtBin;
+            item.flyIsCorrect = autoSortActive || item.effectiveCategory === caughtBin;
+            this.resolveItemArrival(item);
+            continue;
+          }
+
+          // Constrain horizontally to room or corridor bounds with soft wall bounce
+          if (item.pos.z < 2.8) {
+            if (item.pos.x < bounds.minX + 0.16) {
+              item.pos.x = bounds.minX + 0.16;
+              item.vel.x = Math.abs(item.vel.x) * 0.35;
+            } else if (item.pos.x > bounds.maxX - 0.16) {
+              item.pos.x = bounds.maxX - 0.16;
+              item.vel.x = -Math.abs(item.vel.x) * 0.35;
+            }
+            if (item.pos.z < bounds.minZ + 0.16) {
+              item.pos.z = bounds.minZ + 0.16;
+              item.vel.z = Math.abs(item.vel.z) * 0.35;
+            }
+            if (!this.doorOpen && item.pos.z > 2.68) {
+              item.pos.z = 2.68;
+              item.vel.z = -Math.abs(item.vel.z) * 0.35;
+            }
+          } else {
+            if (item.pos.x < -5.2) {
+              item.pos.x = -5.2;
+              item.vel.x = Math.abs(item.vel.x) * 0.35;
+            } else if (item.pos.x > 5.2) {
+              item.pos.x = 5.2;
+              item.vel.x = -Math.abs(item.vel.x) * 0.35;
+            }
+            if (item.pos.z > 5.85) {
+              item.pos.z = 5.85;
+              item.vel.z = -Math.abs(item.vel.z) * 0.35;
+            }
+          }
+
+          // Ceiling bounce
+          const ceilY = this.apartment.getCeilingHeightAt(item.pos.x, item.pos.z, Math.max(0, item.pos.y - 0.2));
+          if (item.pos.y > ceilY - 0.16) {
+            item.pos.y = ceilY - 0.16;
+            if (item.vel.y > 0) item.vel.y = -item.vel.y * 0.25;
+          }
+
+          handGrp.position.copy(item.pos);
+          handGrp.rotation.x += dt * 7.5;
+          handGrp.rotation.z += dt * 5.2;
+
+          // Check landing support surface
+          const aptY = this.apartment.getApartmentSupportY(item.pos.x, item.pos.z, Math.max(0, item.pos.y), 0.12);
+          const furnY = this.getFurnitureSurfaceY(item.pos.x, item.pos.z, Math.max(item.halfW, item.halfD), aptY) ?? aptY;
+          const supY = this.computeSupportY(
+            item.pos.x + item.centerOffsetX,
+            item.pos.z + item.centerOffsetZ,
+            item.halfW,
+            item.halfD,
+            Math.max(aptY, furnY),
+            item,
+          );
+
+          if (item.pos.y <= supY + 0.02 && item.vel.y <= 0) {
+            this.releaseItemHandGroup(item);
+            item.state = 'pile';
+            item.pos.y = supY;
+            item.supportY = supY;
+            item.vel.set(0, 0, 0);
+            item.scaleCurrent = 1;
+            this.addToSpatialGrid(item);
+            this.recalculatePileSupportsNear(item.pos.x, item.pos.z, 0.8);
+            this.syncItemInstanceTransform(item, true);
             this.activeTrashItems.delete(item);
           }
         } else if (item.state === 'flying_in') {
@@ -2363,15 +3794,132 @@ export class CleaningGameEngine {
       }
     }
 
-    // 7A. Position actively LMB-held trash or Gokijet spray can right in front of the player
+    // 6B. Room-Owner Valuables Flight & Ballistic Throw (Recovery Box / Accidental Trash Bin)
+    for (const val of this.valuables) {
+      if (val.state === 'thrown') {
+        val.vel.y -= 15.5 * dt;
+        val.pos.addScaledVector(val.vel, dt);
+        val.mesh.position.copy(val.pos);
+        val.mesh.rotation.y += dt * 6.5;
+
+        // Check Keepsake Box catch
+        const kb = this.apartment.keepsakeBoxPos;
+        if (
+          Math.hypot(val.pos.x - kb.x, val.pos.z - kb.z) < 0.56 &&
+          val.pos.y >= 0.04 &&
+          val.pos.y <= 1.05
+        ) {
+          val.flyEnd.set(kb.x, kb.y + 0.36, kb.z);
+          val.state = 'flying_to_box';
+          val.flyStart.copy(val.pos);
+          val.flyProgress = 0.92;
+          val.flyDuration = 0.1;
+          continue;
+        }
+
+        // Check Trash Bin catch (Angry Owner Game Over!)
+        if (val.pos.z > 3.9 && val.pos.y >= 0.12 && val.pos.y <= 1.32) {
+          let hitBinPos: THREE.Vector3 | null = null;
+          for (const bp of this.stationPositions.values()) {
+            if (Math.hypot(val.pos.x - bp.x, val.pos.z - bp.z) < 0.56) {
+              hitBinPos = bp;
+              break;
+            }
+          }
+          if (hitBinPos) {
+            val.flyEnd.set(hitBinPos.x, 0.84, hitBinPos.z);
+            this.triggerOwnerRageGameOver(val);
+            continue;
+          }
+        }
+
+        // Constrain & land safely as 'world'
+        const b = this.apartment.interiorBounds;
+        if (val.pos.z < 2.8) {
+          val.pos.x = THREE.MathUtils.clamp(val.pos.x, b.minX + 0.18, b.maxX - 0.18);
+          val.pos.z = THREE.MathUtils.clamp(val.pos.z, b.minZ + 0.18, this.doorOpen ? 2.95 : 2.66);
+        } else {
+          val.pos.x = THREE.MathUtils.clamp(val.pos.x, -5.0, 5.0);
+          val.pos.z = THREE.MathUtils.clamp(val.pos.z, 2.92, 5.75);
+        }
+
+        const aptY = this.apartment.getApartmentSupportY(val.pos.x, val.pos.z, Math.max(0, val.pos.y), 0.1);
+        const furnY = this.getFurnitureSurfaceY(val.pos.x, val.pos.z, 0.12, aptY) ?? aptY;
+        const supY = this.computeSupportY(val.pos.x, val.pos.z, 0.14, 0.14, Math.max(aptY, furnY), null);
+
+        if (val.pos.y <= supY + 0.02 && val.vel.y <= 0) {
+          val.state = 'world';
+          val.pos.y = supY + 0.015;
+          val.vel.set(0, 0, 0);
+          val.mesh.position.copy(val.pos);
+          val.mesh.rotation.set(0, val.baseRotY, 0);
+          val.mesh.scale.setScalar(1.0);
+        }
+      } else if (val.state === 'flying_to_box' || val.state === 'flying_to_bin') {
+        val.flyProgress += dt / val.flyDuration;
+        const t = Math.min(val.flyProgress, 1);
+        const arcH = Math.sin(t * Math.PI) * 0.45;
+        this._vecB.lerpVectors(val.flyStart, val.flyEnd, t);
+        this._vecB.y += arcH;
+        val.mesh.position.copy(this._vecB);
+        val.mesh.rotation.y += dt * 6;
+
+        if (t >= 1) {
+          if (val.state === 'flying_to_box') {
+            val.state = 'recovered';
+            const recIdx = this.valuables.filter((v) => v.state === 'recovered').length - 1;
+            this.apartment.keepsakeBoxSlotRoot.add(val.mesh);
+            val.mesh.position.set((recIdx - 1) * 0.15, 0.04, (recIdx % 2 === 0 ? -0.05 : 0.06));
+            val.mesh.rotation.set(0, 0.25 * recIdx, 0);
+            val.mesh.scale.setScalar(0.82);
+
+            this.skillPoints += 1;
+            this.saveData = { ...this.saveData, skillPoints: this.skillPoints };
+            persistSave(this.saveData);
+
+            this.sound.playValuableRecovered();
+            this.spawnBurst(
+              this.apartment.keepsakeBoxPos.x,
+              this.apartment.keepsakeBoxPos.y + 0.38,
+              this.apartment.keepsakeBoxPos.z,
+              0xfbbf24,
+              16,
+            );
+            this.refreshDoorNotice();
+            this.pushFeedback(
+              'valuable',
+              `探し物「${val.def.nameJa}」を回収BOXに確保！ (+1 SP)`,
+              '玄関ドアの張り紙にも「回収済」が記録されました',
+            );
+            this.checkStageClear();
+            this.emitHud();
+          } else {
+            this.triggerOwnerRageGameOver(val);
+          }
+        }
+      } else if (val.state === 'world') {
+        const hoverSc = val === this.lookedValuable ? 1.09 : 1.0;
+        val.mesh.scale.setScalar(THREE.MathUtils.damp(val.mesh.scale.x, hoverSc, 14, dt));
+      }
+    }
+
+    // 7A. Position actively LMB-held trash, valuable, or Gokijet spray can
     if (this.holdingTrash) {
-      const it = this.holdingTrash;
-      const grp = this.ensureItemHandGroup(it);
+      const grp = this.ensureItemHandGroup(this.holdingTrash);
       grp.position.x = THREE.MathUtils.damp(grp.position.x, 0.02, 18, dt);
       grp.position.y = THREE.MathUtils.damp(grp.position.y, -0.18, 18, dt);
       grp.position.z = THREE.MathUtils.damp(grp.position.z, -0.58, 18, dt);
       grp.rotation.set(0.14, elapsed * 0.8, 0.04);
       grp.scale.setScalar(THREE.MathUtils.damp(grp.scale.x, 0.62, 16, dt));
+    }
+
+    if (this.holdingValuable) {
+      const grp = this.holdingValuable.mesh;
+      grp.position.x = THREE.MathUtils.damp(grp.position.x, 0.02, 18, dt);
+      grp.position.y = THREE.MathUtils.damp(grp.position.y, -0.17, 18, dt);
+      grp.position.z = THREE.MathUtils.damp(grp.position.z, -0.52, 18, dt);
+      grp.rotation.set(0.16, elapsed * 0.9, 0.04);
+      grp.scale.setScalar(THREE.MathUtils.damp(grp.scale.x, 0.86, 16, dt));
     }
 
     if (this.holdingGokijet) {
@@ -2387,9 +3935,10 @@ export class CleaningGameEngine {
       this.gokijet.group.scale.setScalar(THREE.MathUtils.damp(this.gokijet.group.scale.x, hoverScale, 14, dt));
     }
 
-    // 7B. Position RMB-stacked 3D items neatly in carry hand slots
-    this.heldItems.forEach((item, idx) => {
-      const grp = this.ensureItemHandGroup(item);
+    // 7B. Position RMB-stacked 3D items (both trash & valuables) neatly in hand slots
+    this.heldItems.forEach((entry, idx) => {
+      const grp =
+        entry.entryType === 'trash' ? this.ensureItemHandGroup(entry.item) : entry.item.mesh;
       const slot = HAND_SLOT_OFFSETS[Math.min(idx, HAND_SLOT_OFFSETS.length - 1)];
       const isActive = idx === this.activeHandIndex;
       const targetX = slot[0];
@@ -2399,19 +3948,74 @@ export class CleaningGameEngine {
       grp.position.y = THREE.MathUtils.damp(grp.position.y, targetY, 14, dt);
       grp.position.z = THREE.MathUtils.damp(grp.position.z, targetZ, 14, dt);
       grp.rotation.set(0.18, elapsed * 0.65 + idx * 1.1, 0.06);
-      const targetSc = isActive ? 0.52 : 0.44;
+      const baseSc = entry.entryType === 'valuable' ? 0.68 : 0.52;
+      const targetSc = isActive ? baseSc : baseSc * 0.85;
       grp.scale.setScalar(THREE.MathUtils.damp(grp.scale.x, targetSc, 14, dt));
     });
 
-    // 7C. Gokijet pressurized spray stream + cockroach hit detection
+    // 7C. Gokijet spray stream
     if (this.holdingGokijet && this.isSpraying && this.phase === 'playing') {
       this.updateGokijetSpray(dt);
     }
 
-    // 7D. Update stylized cockroaches (scuttling AI, headlamp fleeing, upside-down death)
+    // 7D. Cockroaches AI
     this.updateCockroaches(dt, elapsed);
 
-    // Target floor ring below looked trash item (matches exact Box3 footprint!)
+    // Target floor ring below looked object & Color Sense rings on held/stacked items
+    const colorTier = getColorSenseActiveTier(this.skills, this.skillTimers.colorSense.activeRem > 0);
+    const showHandRings = this.phase === 'playing' && colorTier >= 1;
+    if (this.handColorRings.length >= 6) {
+      // Slot 0: actively held trash item
+      const holdRing = this.handColorRings[0];
+      if (showHandRings && this.holdingTrash && this.holdingTrash.handGroup) {
+        const grp = this.holdingTrash.handGroup;
+        const rScale = THREE.MathUtils.clamp(
+          Math.max(this.holdingTrash.halfW, this.holdingTrash.halfD) * grp.scale.x * 1.15,
+          0.085,
+          0.14,
+        );
+        holdRing.visible = true;
+        holdRing.position.set(
+          grp.position.x,
+          grp.position.y + Math.min(this.holdingTrash.exactHeight * 0.45 * grp.scale.y, 0.08),
+          grp.position.z,
+        );
+        holdRing.scale.setScalar(rScale);
+        (holdRing.material as THREE.MeshBasicMaterial).color.setHex(
+          CATEGORY_META[this.holdingTrash.effectiveCategory].colorNum,
+        );
+      } else {
+        holdRing.visible = false;
+      }
+
+      // Slots 1..5: stacked trash items in hands
+      for (let i = 0; i < 5; i++) {
+        const stackRing = this.handColorRings[i + 1];
+        const entry = i < this.heldItems.length ? this.heldItems[i] : null;
+        const grp =
+          showHandRings && entry && entry.entryType === 'trash' ? entry.item.handGroup : null;
+        if (entry && entry.entryType === 'trash' && grp) {
+          const item = entry.item;
+          const rScale = THREE.MathUtils.clamp(
+            Math.max(item.halfW, item.halfD) * grp.scale.x * 1.18,
+            0.068,
+            0.115,
+          );
+          stackRing.visible = true;
+          stackRing.position.set(
+            grp.position.x,
+            grp.position.y + Math.min(item.exactHeight * 0.45 * grp.scale.y, 0.065),
+            grp.position.z,
+          );
+          stackRing.scale.setScalar(rScale);
+          (stackRing.material as THREE.MeshBasicMaterial).color.setHex(
+            CATEGORY_META[item.effectiveCategory].colorNum,
+          );
+        } else {
+          stackRing.visible = false;
+        }
+      }
+    }
     if (this.lookedTrash && this.phase === 'playing') {
       this.hoverHalo.visible = true;
       this.hoverHalo.position.set(
@@ -2421,12 +4025,28 @@ export class CleaningGameEngine {
       );
       const haloMat = this.hoverHalo.material as THREE.MeshBasicMaterial;
       haloMat.color.setHex(
-        this.skills.colorSense >= 1
-          ? CATEGORY_META[this.lookedTrash.effectiveCategory].colorNum
-          : 0xfef08a,
+        colorTier >= 1 ? CATEGORY_META[this.lookedTrash.effectiveCategory].colorNum : 0xfef08a,
       );
       const footprint = Math.max(this.lookedTrash.halfW, this.lookedTrash.halfD);
       this.hoverHalo.scale.setScalar(Math.max(footprint / 0.19, 0.45));
+    } else if (this.lookedValuable && this.phase === 'playing') {
+      this.hoverHalo.visible = true;
+      this.hoverHalo.position.set(
+        this.lookedValuable.pos.x,
+        this.lookedValuable.pos.y + 0.016,
+        this.lookedValuable.pos.z,
+      );
+      (this.hoverHalo.material as THREE.MeshBasicMaterial).color.setHex(0xf59e0b);
+      this.hoverHalo.scale.setScalar(0.85);
+    } else if (this.lookedStuffedBag && !this.lookedStuffedBag.opened && this.phase === 'playing') {
+      this.hoverHalo.visible = true;
+      this.hoverHalo.position.set(
+        this.lookedStuffedBag.pos.x,
+        this.lookedStuffedBag.pos.y + 0.02,
+        this.lookedStuffedBag.pos.z,
+      );
+      (this.hoverHalo.material as THREE.MeshBasicMaterial).color.setHex(0x38bdf8);
+      this.hoverHalo.scale.setScalar(1.35);
     } else if (this.lookedGokijet && this.phase === 'playing') {
       this.hoverHalo.visible = true;
       this.hoverHalo.position.set(this.gokijetPos.x, this.gokijetPos.y + 0.015, this.gokijetPos.z);
@@ -2491,7 +4111,6 @@ export class CleaningGameEngine {
       this.sound.playSprayBurst();
     }
 
-    // Emit pressurized aerosol mist stream from nozzle tip along camera view ray
     this.sprayEmitAcc += dt;
     const camForward = this._vecC.set(0, 0, -1).applyQuaternion(this.camera.quaternion).normalize();
     while (this.sprayEmitAcc >= 0.016) {
@@ -2513,7 +4132,6 @@ export class CleaningGameEngine {
       }
     }
 
-    // Check cone hit against all living cockroaches (range 2.8m)
     for (const r of this.roaches) {
       if (r.state !== 'alive') continue;
       this._vecB.subVectors(r.pos, this.camera.position);
@@ -2543,21 +4161,20 @@ export class CleaningGameEngine {
 
             const rem = this.roaches.filter((x) => x.state === 'alive').length;
             if (rem === 0) {
-              // Bonus +1 SP for exterminating all cockroaches in the room!
               this.skillPoints += 1;
               this.saveData = { ...this.saveData, skillPoints: this.skillPoints };
               persistSave(this.saveData);
               this.pushFeedback(
                 'bag_full',
                 '室内のゴキブリを全滅！ +1 スキルポイント獲得',
-                'あとはゴミをすべて分別して清掃を完了しよう',
+                'あとはゴミ分別と探し物回収を完了しよう',
               );
               this.checkStageClear();
             } else {
               this.pushFeedback(
                 'correct',
                 `ゴキブリを撃退！（残り ${rem}匹）`,
-                'ゴミの陰や壁際をヘッドランプで照らして探そう',
+                'ゴミの陰や奥の部屋もヘッドランプで照らして探そう',
               );
             }
             this.emitHud();
@@ -2576,7 +4193,6 @@ export class CleaningGameEngine {
 
       if (r.state === 'dying') {
         r.deathTimer += dt;
-        // Flip upside-down with twitching legs then dissolve cleanly
         const flip = Math.min(r.deathTimer / 0.22, 1);
         r.rig.bodyGroup.rotation.z = flip * Math.PI;
         r.rig.bodyGroup.position.y = 0.015 + Math.sin(flip * Math.PI) * 0.032;
@@ -2597,7 +4213,6 @@ export class CleaningGameEngine {
 
       if (r.startleCooldown > 0) r.startleCooldown -= dt;
 
-      // Check startle triggers (Headlamp beam photophobia OR player stepping very close!)
       if (canSeePlayer && r.aiMode !== 'fleeing' && r.startleCooldown <= 0) {
         this._vecA.subVectors(r.pos, this.camera.position);
         const dist = this._vecA.length();
@@ -2625,7 +4240,6 @@ export class CleaningGameEngine {
       }
 
       if (r.aiMode === 'hiding') {
-        // HIDING MODE: Tense stillness tucked in dark cover! Only slow occasional antennae twitch.
         const slowPulse = Math.sin(elapsed * 2.4 + r.id * 1.9);
         const antJitter = slowPulse > 0.72 ? Math.sin(elapsed * 18 + r.id) * 0.2 : 0;
         r.rig.antennaL.rotation.y = antJitter;
@@ -2636,7 +4250,6 @@ export class CleaningGameEngine {
 
         r.hideTimer -= dt;
         if (r.hideTimer <= 0) {
-          // Abruptly dart to a new dark hiding spot nearby!
           const dest = this.findCoverSpot(r.pos.x, r.pos.z, false);
           r.aiMode = 'darting';
           r.targetX = dest[0];
@@ -2644,7 +4257,6 @@ export class CleaningGameEngine {
           r.moveTimer = 0.9 + Math.random() * 1.05;
         }
       } else {
-        // DARTING or FLEEING MODE: Fast crisp burst to the next cover spot, then freeze again!
         r.rig.antennaL.rotation.y = Math.sin(elapsed * 22 + r.id) * 0.34;
         r.rig.antennaR.rotation.y = -Math.sin(elapsed * 22 + r.id + 0.7) * 0.34;
 
@@ -2654,11 +4266,9 @@ export class CleaningGameEngine {
         r.moveTimer -= dt;
 
         if (dist < 0.08 || r.moveTimer <= 0) {
-          // Arrived at cover -> snap cleanly back into quiet hiding mode!
           r.aiMode = 'hiding';
           r.hideTimer = 3.2 + Math.random() * 4.8;
         } else {
-          // Smoothly rotate body toward movement direction (-Z is forward on rig)
           const desiredYaw = Math.atan2(-dx, -dz);
           let diff = desiredYaw - r.yaw;
           while (diff > Math.PI) diff -= Math.PI * 2;
@@ -2672,12 +4282,10 @@ export class CleaningGameEngine {
             r.pos.x = stepX;
             r.pos.z = stepZ;
           } else {
-            // Reached a wall/furniture shadow edge -> tuck in and hide!
             r.aiMode = 'hiding';
             r.hideTimer = 3.0 + Math.random() * 4.2;
           }
 
-          // Fast alternating leg scuttling animation
           r.legPhase += dt * curSpd * 42;
           r.rig.legs.forEach((leg, idx) => {
             const phase = r.legPhase + (idx % 2 === 0 ? 0 : Math.PI) + Math.floor(idx / 2) * 0.8;
@@ -2692,22 +4300,8 @@ export class CleaningGameEngine {
   }
 
   private getPlayerSupportHeight(x: number, z: number, currentFeetY: number): number {
-    let supportY = 0;
-
-    // 1. Walkable furniture tops (low table, bed)
-    for (const obs of this.apartment.obstacles) {
-      if (!obs.allowTrashOnTop) continue;
-      if (
-        x >= obs.minX - PLAYER_RADIUS * 0.5 &&
-        x <= obs.maxX + PLAYER_RADIUS * 0.5 &&
-        z >= obs.minZ - PLAYER_RADIUS * 0.5 &&
-        z <= obs.maxZ + PLAYER_RADIUS * 0.5
-      ) {
-        if (obs.topY <= currentFeetY + 0.34 && obs.topY > supportY) {
-          supportY = obs.topY;
-        }
-      }
-    }
+    // 1. Apartment floors, loft mezzanine, stairs, oshiire shelf, and walkable furniture
+    let supportY = this.apartment.getApartmentSupportY(x, z, currentFeetY, PLAYER_RADIUS);
 
     // 2. Outdoor cleaner's crate
     if (Math.abs(x - -1.12) < 0.25 + PLAYER_RADIUS * 0.5 && Math.abs(z - 3.28) < 0.21 + PLAYER_RADIUS * 0.5) {
@@ -2716,7 +4310,18 @@ export class CleaningGameEngine {
       }
     }
 
-    // 3. Spatial-grid query for exact Box3 tops of nearby trash items (lets you jump & stand on the mountain!)
+    // 3. Unopened stuffed garbage bags (walkable / jumpable!)
+    for (const bag of this.stuffedBags) {
+      if (bag.opened) continue;
+      const topY = bag.pos.y + bag.height * 0.86;
+      if (topY > currentFeetY + 0.34) continue;
+      const r = bag.radius + PLAYER_RADIUS * 0.6;
+      if (Math.hypot(x - bag.pos.x, z - bag.pos.z) <= r && topY > supportY) {
+        supportY = topY;
+      }
+    }
+
+    // 4. Spatial-grid exact Box3 tops of nearby loose trash
     const nearby = this.querySpatialGrid(x - 0.55, x + 0.55, z - 0.55, z + 0.55);
     for (let i = 0; i < nearby.length; i++) {
       const item = nearby[i];
@@ -2759,7 +4364,6 @@ export class CleaningGameEngine {
       const dx = (-sinY * moveForward + cosY * moveRight) * speed * dt;
       const dz = (-cosY * moveForward - sinY * moveRight) * speed * dt;
 
-      // Resolve X and Z against walls, doorway, furniture, trash, and outdoor bins at current feet height
       const [nx, nz] = this.resolveFullPlayerCollision(
         this.playerPos.x + dx,
         this.playerPos.z + dz,
@@ -2768,21 +4372,67 @@ export class CleaningGameEngine {
       this.playerPos.x = nx;
       this.playerPos.z = nz;
       if (this.isGrounded) {
-        this.walkBobPhase += dt * (8.5 + this.skills.speed * 1.4);
+        this.walkBobPhase += dt * (8.5 + this.skills.speed * 0.9);
       }
     }
 
-    // Vertical Jump / Gravity / Stand-on-Trash kinematics
+    // Idle-holding inner thought: standing still while holding trash/valuable displays flavor text + category!
+    if (
+      this.phase === 'playing' &&
+      !this.uiModalOpen &&
+      (this.holdingTrash || this.holdingValuable)
+    ) {
+      if (!moving && this.isGrounded) {
+        this.holdIdleSec += dt;
+        if (this.holdIdleSec >= 1.05 && !this.holdThought) {
+          if (this.holdingTrash) {
+            const catMeta = CATEGORY_META[this.holdingTrash.effectiveCategory];
+            this.holdThought = {
+              itemNameJa: this.holdingTrash.def.nameJa,
+              flavorJa: this.holdingTrash.def.flavorJa,
+              categoryLabelJa: catMeta.nameJa,
+              categoryColorHex: catMeta.colorHex,
+              isValuable: false,
+            };
+          } else if (this.holdingValuable) {
+            this.holdThought = {
+              itemNameJa: this.holdingValuable.def.nameJa,
+              flavorJa: this.holdingValuable.def.flavorJa,
+              categoryLabelJa: '部屋主の探し物（拾い物回収BOXへ）',
+              categoryColorHex: '#F59E0B',
+              isValuable: true,
+            };
+          }
+          this.emitHud();
+        }
+      } else {
+        this.holdIdleSec = 0;
+        if (this.holdThought) {
+          this.holdThought = null;
+          this.emitHud();
+        }
+      }
+    } else {
+      this.holdIdleSec = 0;
+      if (this.holdThought) {
+        this.holdThought = null;
+        this.emitHud();
+      }
+    }
+
+    // Vertical Jump / Gravity / Stand-on-Trash & Multi-Level Loft kinematics
     const supportY = this.getPlayerSupportHeight(this.playerPos.x, this.playerPos.z, this.playerFeetY);
-    const inDoorBand = this.playerPos.z > 2.42 && this.playerPos.z < 3.16;
-    const localCeiling = inDoorBand ? DOORWAY_LINTEL_Y : ROOM_CEILING_Y;
+    const localCeiling = this.apartment.getCeilingHeightAt(
+      this.playerPos.x,
+      this.playerPos.z,
+      this.playerFeetY,
+    );
 
     if (!this.isGrounded || this.playerFeetY > supportY + 0.015) {
       this.isGrounded = false;
       this.playerVelY -= 15.8 * dt;
       this.playerFeetY += this.playerVelY * dt;
 
-      // Prevent feet from carrying camera through ceiling
       const maxFeetY = Math.max(0, localCeiling - 0.82);
       if (this.playerFeetY > maxFeetY) {
         this.playerFeetY = maxFeetY;
@@ -2795,13 +4445,11 @@ export class CleaningGameEngine {
         this.isGrounded = true;
       }
     } else {
-      // Smoothly step up/down across uneven trash piles
       this.playerFeetY = THREE.MathUtils.damp(this.playerFeetY, supportY, 18, dt);
       this.playerVelY = 0;
       this.isGrounded = true;
     }
 
-    // Smooth camera eye height with automatic headroom ducking near ceiling / doorway lintel
     const bob = moving && this.isGrounded ? Math.sin(this.walkBobPhase) * 0.03 : 0;
     const targetEyeY = Math.min(this.playerFeetY + EYE_HEIGHT, localCeiling - 0.16) + bob;
     this.playerPos.y = THREE.MathUtils.damp(this.playerPos.y, targetEyeY, 16, dt);
@@ -2818,16 +4466,16 @@ export class CleaningGameEngine {
     const canPassDoor = this.doorOpen && this.doorOpenProgress > 0.55;
     let [x, z] = this.apartment.constrainPlayerPosition(rawX, rawZ, PLAYER_RADIUS, feetY, canPassDoor);
 
-    // 1. Spatial-grid Box-vs-Circle collision against ONLY nearby trash (~10-25 items instead of 1,200!)
     let blockedByTrash = false;
     const nearbyTrash = this.querySpatialGrid(x - 0.72, x + 0.72, z - 0.72, z + 0.72);
     for (let iter = 0; iter < 4; iter++) {
       let pushed = false;
+
+      // 1. Loose trash collision
       for (let i = 0; i < nearbyTrash.length; i++) {
         const item = nearbyTrash[i];
         if (item.state !== 'pile') continue;
         const itemTop = item.pos.y + item.exactHeight;
-        // Skip items safely overhead OR low enough to step/stand onto from current feetY!
         if (item.pos.y > feetY + 1.55) continue;
         if (itemTop <= feetY + 0.28) continue;
 
@@ -2836,7 +4484,6 @@ export class CleaningGameEngine {
         const hx = item.halfW * 0.94;
         const hz = item.halfD * 0.94;
 
-        // Closest point on the trash AABB to player circle center
         const qx = THREE.MathUtils.clamp(x, cx - hx, cx + hx);
         const qz = THREE.MathUtils.clamp(z, cz - hz, cz + hz);
         const dx = x - qx;
@@ -2863,7 +4510,24 @@ export class CleaningGameEngine {
         }
       }
 
-      // 2. Solid collision against outdoor sorting bin stands
+      // 1B. Unopened stuffed garbage bags collision
+      for (const bag of this.stuffedBags) {
+        if (bag.opened) continue;
+        const bagTop = bag.pos.y + bag.height;
+        if (bag.pos.y > feetY + 1.55 || bagTop <= feetY + 0.3) continue;
+        const dx = x - bag.pos.x;
+        const dz = z - bag.pos.z;
+        const minDist = bag.radius * 0.92 + PLAYER_RADIUS;
+        const dSq = dx * dx + dz * dz;
+        if (dSq < minDist * minDist && dSq > 0.0001) {
+          pushed = true;
+          const d = Math.sqrt(dSq);
+          x = bag.pos.x + (dx / d) * minDist;
+          z = bag.pos.z + (dz / d) * minDist;
+        }
+      }
+
+      // 2. Outdoor sorting bin stands
       for (const bp of this.stationPositions.values()) {
         const dx = x - bp.x;
         const dz = z - bp.z;
@@ -2877,12 +4541,10 @@ export class CleaningGameEngine {
         }
       }
 
-      // Re-apply apartment walls & closed/open doorway jambs so trash can never push player into walls
       [x, z] = this.apartment.constrainPlayerPosition(x, z, PLAYER_RADIUS, feetY, canPassDoor);
       if (!pushed) break;
     }
 
-    // Helpful first-bump hint if player tries pushing into the packed doorway wall
     if (blockedByTrash && this.doorOpen && !this.feedback && this.clearedItems < 4) {
       this.pushFeedback(
         'info',
@@ -2896,8 +4558,9 @@ export class CleaningGameEngine {
   }
 
   private emitHud() {
-    const toHudItem = (it: TrashInstance): HeldItemHud => ({
+    const toHudTrash = (it: TrashInstance): HeldItemHud => ({
       id: it.id,
+      isValuable: false,
       kind: it.def.kind,
       nameJa: it.def.nameJa,
       effectiveCategory: it.effectiveCategory,
@@ -2905,9 +4568,60 @@ export class CleaningGameEngine {
       volume: it.def.volume,
     });
 
-    const heldItemsHud: HeldItemHud[] = this.heldItems.map(toHudItem);
-    const holdingTrashHud: HeldItemHud | null = this.holdingTrash ? toHudItem(this.holdingTrash) : null;
+    const toHudValuable = (v: ValuableInstance): HeldItemHud => ({
+      id: 100000 + v.id,
+      isValuable: true,
+      valuableKind: v.def.kind,
+      nameJa: v.def.nameJa,
+      sizeLabelJa: v.def.sizeLabelJa,
+      volume: 0,
+    });
+
+    const heldItemsHud: HeldItemHud[] = this.heldItems.map((entry) =>
+      entry.entryType === 'trash' ? toHudTrash(entry.item) : toHudValuable(entry.item),
+    );
+
+    const holdingTrashHud: HeldItemHud | null = this.holdingValuable
+      ? toHudValuable(this.holdingValuable)
+      : this.holdingTrash
+        ? toHudTrash(this.holdingTrash)
+        : null;
+
     const roachesRemaining = this.roaches.filter((r) => r.state === 'alive').length;
+    const stuffedBagsRemaining = this.stuffedBags.filter((b) => !b.opened).length;
+    const valuablesHud: ValuableStatusHud[] = this.valuables.map((v) => ({
+      kind: v.def.kind,
+      nameJa: v.def.nameJa,
+      shortJa: v.def.shortJa,
+      recovered: v.state === 'recovered',
+    }));
+    const valuablesRecovered = valuablesHud.filter((v) => v.recovered).length;
+    const colorTier = getColorSenseActiveTier(this.skills, this.skillTimers.colorSense.activeRem > 0);
+
+    const activeSkillsHud: ActiveSkillRuntimeHud[] = ACTIVE_SKILL_ORDER.map((sid) => {
+      const def = SKILL_DEFINITIONS.find((d) => d.id === sid)!;
+      const lv = this.skills[sid];
+      const spec = ACTIVE_SKILL_SPECS[sid][lv];
+      const timer = this.skillTimers[sid];
+      return {
+        id: sid,
+        hotkey: def.hotkeyLabel ?? '',
+        nameJa: def.nameJa.replace('（発動スキル）', ''),
+        level: lv,
+        isActive: timer.activeRem > 0,
+        activeRemainingSec: timer.activeRem,
+        activeDurationSec: spec.durationSec,
+        cooldownRemainingSec: timer.cooldownRem,
+        cooldownDurationSec: spec.cooldownSec,
+        targetCategoryLabel:
+          sid === 'magnet'
+            ? (() => {
+                const cat = this.magnetTargetCategory ?? this.resolveMagnetTargetCategory(false);
+                return cat ? CATEGORY_META[cat].shortJa : undefined;
+              })()
+            : undefined,
+      };
+    });
 
     let lookTarget: LookTargetHud | null = null;
     if (this.lookedDoor) {
@@ -2916,27 +4630,52 @@ export class CleaningGameEngine {
         nameJa: this.doorOpen ? '203号室 玄関ドア（開）' : '203号室 玄関ドア（閉）',
         actionHintJa: this.doorOpen
           ? '左クリックまたはEキーでドアを閉める'
-          : '左クリックまたはEキーでドアを開ける',
+          : '左クリックまたはEキーでドアを開ける（探し物リスト貼付あり）',
+      };
+    } else if (this.lookedInteriorDoor) {
+      lookTarget = {
+        kind: 'interior_door',
+        nameJa: `${this.lookedInteriorDoor.nameJa}（${this.lookedInteriorDoor.open ? '開' : '閉'}）`,
+        actionHintJa: this.lookedInteriorDoor.open
+          ? '左クリックまたはEキーで閉める'
+          : '左クリックまたはEキーで開ける',
+      };
+    } else if (this.lookedKeepsakeBox) {
+      lookTarget = {
+        kind: 'keepsake_box',
+        nameJa: '拾い物回収BOX（部屋主の探し物専用）',
+        actionHintJa: this.holdingValuable
+          ? '右クリックで回収BOXへ投げ入れる！'
+          : this.heldItems.some((e) => e.entryType === 'valuable')
+            ? '左クリックで回収BOXへ入れる'
+            : '玄関ドアに貼られた探し物を見つけたらここに入れよう',
       };
     } else if (this.lookedBin) {
       const meta = CATEGORY_META[this.lookedBin];
-      const pct = Math.round(this.binFillVolume.get(this.lookedBin) ?? 0);
+      const pct = Math.round(((this.binFillVolume.get(this.lookedBin) ?? 0) / BAG_VOLUME_CAPACITY) * 100);
+      const holdingDanger =
+        this.holdingValuable !== null ||
+        (this.heldItems.length > 0 &&
+          this.heldItems[Math.min(this.activeHandIndex, this.heldItems.length - 1)]?.entryType ===
+            'valuable');
       lookTarget = {
         kind: 'bin',
         nameJa: `${meta.nameJa} ゴミ箱`,
         category: this.lookedBin,
         bagFillPct: pct,
-        actionHintJa: this.holdingTrash
-          ? '左クリックを離して投入！'
-          : this.heldItems.length > 0
-            ? '左クリックでスタック中のゴミを投入'
-            : 'ゴミを左長押しで運んでここで離そう',
+        actionHintJa: holdingDanger
+          ? '【危険！】探し物をゴミ箱に捨てると部屋主が激怒してゲームオーバー！'
+          : this.holdingTrash
+            ? '右クリックでゴミ箱へスローイング！'
+            : this.heldItems.length > 0
+              ? '右クリックで取り出してスローイング'
+              : 'ゴミをここへ投げ入れよう',
       };
     } else if (this.lookedGokijet && !this.holdingGokijet) {
       lookTarget = {
         kind: 'gokijet',
         nameJa: 'ゴキジェット PRO',
-        actionHintJa: '左クリック長押しでホールド → 右クリックで噴射！',
+        actionHintJa: '左クリックで装備 → 右クリックで噴射！',
       };
     } else if (this.lookedRoach) {
       lookTarget = {
@@ -2944,25 +4683,49 @@ export class CleaningGameEngine {
         nameJa: this.lookedRoach.aiMode === 'hiding' ? 'ゴキブリ（物陰に潜伏中）' : 'ゴキブリ（害虫）',
         actionHintJa: this.holdingGokijet
           ? '右クリック長押しでゴキジェット噴射！'
-          : 'ドア外のゴキジェットを左長押しで持って駆除しよう',
+          : 'ドア外のゴキジェットを装備して駆除しよう',
+      };
+    } else if (this.lookedValuable) {
+      lookTarget = {
+        kind: 'valuable',
+        nameJa: `【探し物】${this.lookedValuable.def.nameJa}`,
+        sizeLabelJa: this.lookedValuable.def.sizeLabelJa,
+        actionHintJa: '左クリックでホールド → ドア右の「拾い物回収BOX」へ！',
+      };
+    } else if (this.lookedStuffedBag && !this.lookedStuffedBag.opened) {
+      const isTight = this.lookedStuffedBag.tightness === 'tight';
+      lookTarget = {
+        kind: 'stuffed_bag',
+        nameJa: isTight
+          ? `固く縛られた大盛りゴミ袋（中に${this.lookedStuffedBag.containedItems.length}個）`
+          : `パンパンのゴミ袋（中に${this.lookedStuffedBag.containedItems.length}個）`,
+        actionHintJa: isTight
+          ? '左クリック長押し（長め）で固い結び目をほどこう！'
+          : '左クリック長押しで袋の口を開けよう！',
       };
     } else if (this.lookedTrash) {
       const def = this.lookedTrash.def;
       lookTarget = {
         kind: 'trash',
         nameJa: def.nameJa,
-        category: this.skills.colorSense >= 1 ? this.lookedTrash.effectiveCategory : undefined,
+        category: colorTier >= 1 ? this.lookedTrash.effectiveCategory : undefined,
         sizeLabelJa: def.sizeLabelJa,
-        actionHintJa: '左クリック長押しでホールド（ホールド中に右クリックでスタック）',
+        actionHintJa: '左クリックでホールド',
       };
     }
 
     const binFillMap: Partial<Record<TrashCategory, number>> = {};
     const binSealedMap: Partial<Record<TrashCategory, number>> = {};
     for (const cat of this.stage.activeCategories) {
-      binFillMap[cat] = Math.round(this.binFillVolume.get(cat) ?? 0);
+      binFillMap[cat] = Math.round(((this.binFillVolume.get(cat) ?? 0) / BAG_VOLUME_CAPACITY) * 100);
       binSealedMap[cat] = this.binSealedCount.get(cat) ?? 0;
     }
+
+    const bagOpenLabelJa = this.openingBag
+      ? this.openingBag.tightness === 'tight'
+        ? '固い結び目をほどいています…'
+        : 'ゴミ袋を開封中…'
+      : null;
 
     this.onStateChange({
       phase: this.phase,
@@ -2972,6 +4735,15 @@ export class CleaningGameEngine {
       totalItems: this.actualTotalItems,
       clearedItems: this.clearedItems,
       remainingItems: Math.max(0, this.actualTotalItems - this.clearedItems),
+      stuffedBagsTotal: this.stuffedBags.length,
+      stuffedBagsRemaining,
+      bagOpenProgress: this.bagOpenProgress,
+      bagOpenLabelJa,
+      valuables: valuablesHud,
+      valuablesRecovered,
+      valuablesTotal: valuablesHud.length,
+      gameOverReasonJa: this.gameOverReasonJa,
+      gameOverItemNameJa: this.gameOverItemNameJa,
       roachesTotal: this.stage.roachCount,
       roachesRemaining,
       headlampOn: this.headlampOn,
@@ -2984,6 +4756,9 @@ export class CleaningGameEngine {
       heldItems: heldItemsHud,
       activeHandIndex: this.activeHandIndex,
       carryCapacity: getCarryCapacity(this.skills),
+      lastStackedCategory: this.lastStackedCategory,
+      activeSkills: activeSkillsHud,
+      hasUnlockableSkill: hasAnyUnlockableSkill(this.skills, this.skillPoints),
       lookTarget,
       skillPoints: this.skillPoints,
       skills: { ...this.skills },
@@ -2993,6 +4768,8 @@ export class CleaningGameEngine {
       mistakeCount: this.mistakeCount,
       elapsedSec: this.elapsedSec,
       feedback: this.feedback,
+      sortPopup: this.sortPopup,
+      holdThought: this.holdThought,
       webglError: this.webglError,
     });
   }
@@ -3018,6 +4795,12 @@ export class CleaningGameEngine {
     window.removeEventListener('resize', this.handleResize);
 
     this.clearTrashBatches();
+    for (const hr of this.handColorRings) {
+      (hr.material as THREE.Material).dispose();
+    }
+    this.handColorRings = [];
+    this.rainLines?.geometry.dispose();
+    this.rainMat?.dispose();
     this.apartment?.dispose();
     this.factory?.dispose();
     this.textures?.dispose();

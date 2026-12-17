@@ -47,6 +47,31 @@ export type TrashKind =
   | 'folded_shirt'
   | 'old_jeans';
 
+export type ValuableKind =
+  | 'wallet'
+  | 'photo'
+  | 'album'
+  | 'keys'
+  | 'plushie';
+
+export interface ValuableDefinition {
+  kind: ValuableKind;
+  nameJa: string;
+  shortJa: string;
+  hintJa: string;
+  flavorJa: string;
+  angryLineJa: string;
+  sizeLabelJa: '小' | '中';
+}
+
+export type ApartmentLayoutId =
+  | 'studio_1r'
+  | 'loft_1r'
+  | 'bath_toilet_1k'
+  | 'oshiire_mega';
+
+export type WeatherMode = 'dim_day' | 'overcast' | 'rain' | 'heavy_rain';
+
 export interface CategoryMeta {
   id: TrashCategory;
   nameJa: string;
@@ -62,9 +87,10 @@ export interface TrashDefinition {
   strictCategory: TrashCategory;
   coarseCategory: 'burnable' | 'nonburnable';
   reasonJa: string;
+  flavorJa: string;
   radius: number;
   height: number;
-  /** Volume units added to the 45L bag (capacity = 100). Larger trash swells the bag more. */
+  /** Volume units added to the 45L bag. Larger trash swells the bag more. */
   volume: number;
   sizeLabelJa: '小' | '中' | '大';
 }
@@ -75,46 +101,103 @@ export interface StageConfig {
   titleJa: string;
   subtitleJa: string;
   difficultyJa: string;
+  layoutId: ApartmentLayoutId;
+  layoutLabelJa: string;
+  weather: WeatherMode;
+  weatherLabelJa: string;
   activeCategories: TrashCategory[];
   totalItems: number;
+  stuffedBagCount: number;
+  valuableCount: number;
   roachCount: number;
   pileMaxLayers: number;
   dustOpacity: number;
   targetTimeSec: number;
 }
 
-export type SkillId = 'capacity' | 'speed' | 'colorSense' | 'reach' | 'spBonus';
+export type ActiveSkillId = 'colorSense' | 'magnet' | 'autoSort';
+export type SkillId =
+  | 'colorSense'
+  | 'magnet'
+  | 'autoSort'
+  | 'speed'
+  | 'reach'
+  | 'capacity'
+  | 'spBonus';
 
 export interface SkillLevels {
-  capacity: number;   // 0..3 -> 2, 3, 4, 5 stack carry slots
-  speed: number;      // 0..3 -> 1.0x, 1.25x, 1.5x, 1.8x walk speed
-  colorSense: number; // 0..2 -> 0: off, 1: target tint/badge, 2: room aura + target tint
-  reach: number;      // 0..2 -> 2.45m, 3.25m, 4.2m pickup/drop reach
-  spBonus: number;    // 0..1 -> +1 extra SP whenever a bag fills up
+  colorSense: number; // 0..4 -> active sorting vision (rings -> x-ray rings -> duration -> cooldown)
+  magnet: number;     // 0..4 -> active same-category suction to player's feet
+  autoSort: number;   // 0..4 -> active auto-sorting regardless of which bin trash is put into
+  speed: number;      // 0..4 -> PASSIVE move speed boost (always active)
+  reach: number;      // 0..4 -> PASSIVE long interact reach (always active)
+  capacity: number;   // 0..3 -> PASSIVE stack carry slots (2, 3, 4, 5)
+  spBonus: number;    // 0..1 -> PASSIVE +1 extra SP whenever a bag fills up
+}
+
+export interface ActiveSkillLevelSpec {
+  powerLabel: string;
+  durationSec: number;
+  cooldownSec: number;
+  upgradeNoteJa: string;
 }
 
 export interface SkillDefinition {
   id: SkillId;
+  isActive: boolean;
+  hotkeyLabel?: string;
   nameJa: string;
   descJa: string;
   maxLevel: number;
   costs: number[];
   levelLabels: string[];
+  activeSpecs?: ActiveSkillLevelSpec[];
 }
 
-export type GamePhase = 'title' | 'playing' | 'cleared';
+export interface ActiveSkillRuntimeHud {
+  id: ActiveSkillId;
+  hotkey: string;
+  nameJa: string;
+  level: number;
+  isActive: boolean;
+  activeRemainingSec: number;
+  activeDurationSec: number;
+  cooldownRemainingSec: number;
+  cooldownDurationSec: number;
+  targetCategoryLabel?: string;
+}
+
+export type GamePhase = 'title' | 'playing' | 'cleared' | 'gameover';
 
 export interface HeldItemHud {
   id: number;
-  kind: TrashKind;
+  isValuable?: boolean;
+  valuableKind?: ValuableKind;
+  kind?: TrashKind;
   nameJa: string;
-  effectiveCategory: TrashCategory;
+  effectiveCategory?: TrashCategory;
   sizeLabelJa: '小' | '中' | '大';
   volume: number;
 }
 
+export interface ValuableStatusHud {
+  kind: ValuableKind;
+  nameJa: string;
+  shortJa: string;
+  recovered: boolean;
+}
+
 export interface LookTargetHud {
-  kind: 'trash' | 'bin' | 'gokijet' | 'cockroach' | 'door';
+  kind:
+    | 'trash'
+    | 'bin'
+    | 'gokijet'
+    | 'cockroach'
+    | 'door'
+    | 'stuffed_bag'
+    | 'valuable'
+    | 'keepsake_box'
+    | 'interior_door';
   nameJa: string;
   category?: TrashCategory;
   sizeLabelJa?: '小' | '中' | '大';
@@ -124,9 +207,22 @@ export interface LookTargetHud {
 
 export interface FeedbackToast {
   id: number;
-  type: 'correct' | 'wrong' | 'bag_full' | 'info';
+  type: 'correct' | 'wrong' | 'bag_full' | 'info' | 'valuable';
   message: string;
   subMessage?: string;
+}
+
+export interface SortPopupHud {
+  id: number;
+  kind: 'success' | 'miss';
+}
+
+export interface HoldThoughtHud {
+  itemNameJa: string;
+  flavorJa: string;
+  categoryLabelJa: string;
+  categoryColorHex?: string;
+  isValuable: boolean;
 }
 
 export interface GameHudState {
@@ -137,6 +233,15 @@ export interface GameHudState {
   totalItems: number;
   clearedItems: number;
   remainingItems: number;
+  stuffedBagsTotal: number;
+  stuffedBagsRemaining: number;
+  bagOpenProgress: number; // 0..1 while holding LMB on a stuffed bag
+  bagOpenLabelJa: string | null;
+  valuables: ValuableStatusHud[];
+  valuablesRecovered: number;
+  valuablesTotal: number;
+  gameOverReasonJa: string | null;
+  gameOverItemNameJa: string | null;
   roachesTotal: number;
   roachesRemaining: number;
   headlampOn: boolean;
@@ -149,6 +254,9 @@ export interface GameHudState {
   heldItems: HeldItemHud[];
   activeHandIndex: number;
   carryCapacity: number;
+  lastStackedCategory: TrashCategory | null;
+  activeSkills: ActiveSkillRuntimeHud[];
+  hasUnlockableSkill: boolean;
   lookTarget: LookTargetHud | null;
   skillPoints: number;
   skills: SkillLevels;
@@ -158,6 +266,8 @@ export interface GameHudState {
   mistakeCount: number;
   elapsedSec: number;
   feedback: FeedbackToast | null;
+  sortPopup: SortPopupHud | null;
+  holdThought: HoldThoughtHud | null;
   webglError: string | null;
 }
 

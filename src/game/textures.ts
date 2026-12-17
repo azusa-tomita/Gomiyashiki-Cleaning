@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { CATEGORY_META } from './stages';
-import type { TrashCategory } from './types';
+import type { TrashCategory, ValuableDefinition } from './types';
 
 function makeCanvas(w: number, h: number): [HTMLCanvasElement, CanvasRenderingContext2D] {
   const canvas = document.createElement('canvas');
@@ -56,6 +56,10 @@ export interface TextureLibrary {
   shampooLabel: THREE.CanvasTexture;
   denimCloth: THREE.CanvasTexture;
   gokijet: THREE.CanvasTexture;
+  bathTile: THREE.CanvasTexture;
+  fusumaPaper: THREE.CanvasTexture;
+  keepsakeBoxLabel: THREE.CanvasTexture;
+  stuffedBagSkin: THREE.CanvasTexture;
   bagTextures: Record<TrashCategory, THREE.CanvasTexture>;
   dispose: () => void;
 }
@@ -806,6 +810,150 @@ export function createTextureLibrary(maxAnisotropy: number): TextureLibrary {
     bagTextures[cat] = reg(finalizeColorTexture(c, aniso));
   }
 
+  // === Wet-room Bath/Toilet Tile (Grimy pale cyan-gray Japanese bath tiles) ===
+  const bathTile = (() => {
+    const [c, ctx] = makeCanvas(256, 256);
+    ctx.fillStyle = '#aebec2';
+    ctx.fillRect(0, 0, 256, 256);
+    const step = 32;
+    for (let y = 0; y < 256; y += step) {
+      for (let x = 0; x < 256; x += step) {
+        const shade = ((x * 7 + y * 13) % 15) - 7;
+        ctx.fillStyle = `rgb(${168 + shade}, ${184 + shade}, ${188 + shade})`;
+        ctx.fillRect(x + 2, y + 2, step - 4, step - 4);
+      }
+    }
+    ctx.strokeStyle = 'rgba(42, 46, 44, 0.58)';
+    ctx.lineWidth = 2;
+    for (let i = 0; i <= 256; i += step) {
+      ctx.beginPath();
+      ctx.moveTo(i, 0);
+      ctx.lineTo(i, 256);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(0, i);
+      ctx.lineTo(256, i);
+      ctx.stroke();
+    }
+    // Soap scum & moldy grout patches near bottom
+    const g = ctx.createLinearGradient(0, 170, 0, 256);
+    g.addColorStop(0, 'rgba(38, 34, 24, 0)');
+    g.addColorStop(1, 'rgba(38, 34, 24, 0.55)');
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 170, 256, 86);
+    return reg(finalizeColorTexture(c, aniso, 3, 3));
+  })();
+
+  // === Aged Japanese Fusuma Sliding Closet Door Texture (押し入れふすま) ===
+  const fusumaPaper = (() => {
+    const [c, ctx] = makeCanvas(256, 512);
+    ctx.fillStyle = '#d4c8aa';
+    ctx.fillRect(0, 0, 256, 512);
+    // Subtle woven paper grain
+    ctx.strokeStyle = 'rgba(130, 114, 84, 0.16)';
+    ctx.lineWidth = 1;
+    for (let y = 0; y < 512; y += 6) {
+      ctx.beginPath();
+      ctx.moveTo(0, y);
+      ctx.lineTo(256, y);
+      ctx.stroke();
+    }
+    // Classic muted gold cloud/wave motif near lower half
+    ctx.fillStyle = 'rgba(176, 152, 102, 0.22)';
+    ctx.beginPath();
+    ctx.ellipse(90, 360, 110, 42, -0.1, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.ellipse(180, 410, 95, 36, 0.08, 0, Math.PI * 2);
+    ctx.fill();
+    // Yellowed grime & water stains
+    const stain = ctx.createRadialGradient(140, 460, 10, 140, 460, 110);
+    stain.addColorStop(0, 'rgba(92, 68, 36, 0.48)');
+    stain.addColorStop(1, 'rgba(92, 68, 36, 0)');
+    ctx.fillStyle = stain;
+    ctx.fillRect(0, 320, 256, 192);
+    // Dark wood border frame
+    ctx.strokeStyle = '#3b2b1a';
+    ctx.lineWidth = 14;
+    ctx.strokeRect(7, 7, 242, 498);
+    // Recessed circular finger pull (引手)
+    ctx.fillStyle = '#2e241b';
+    ctx.beginPath();
+    ctx.arc(44, 265, 16, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = '#9a8458';
+    ctx.lineWidth = 3;
+    ctx.stroke();
+    return reg(finalizeColorTexture(c, aniso));
+  })();
+
+  // === Outdoor Keepsake Retrieval Box Plaque (拾い物回収BOX) ===
+  const keepsakeBoxLabel = (() => {
+    const [c, ctx] = makeCanvas(512, 256);
+    ctx.fillStyle = '#fef3c7';
+    ctx.fillRect(0, 0, 512, 256);
+    ctx.fillStyle = '#b45309';
+    ctx.fillRect(0, 0, 512, 64);
+    ctx.strokeStyle = '#92400e';
+    ctx.lineWidth = 10;
+    ctx.strokeRect(5, 5, 502, 246);
+
+    ctx.fillStyle = '#ffffff';
+    ctx.font = '900 32px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('部屋主の大切な品', 256, 44);
+
+    ctx.fillStyle = '#1c1917';
+    ctx.font = '900 54px sans-serif';
+    ctx.fillText('拾い物回収BOX', 256, 146);
+
+    ctx.fillStyle = '#b91c1c';
+    ctx.font = 'bold 26px sans-serif';
+    ctx.fillText('探し物は絶対に捨てずここへ！', 256, 210);
+    ctx.textAlign = 'left';
+    return reg(finalizeColorTexture(c, aniso));
+  })();
+
+  // === Stuffed Tied Garbage Bag Skin (パンパンの半透明ごみ袋) ===
+  const stuffedBagSkin = (() => {
+    const [c, ctx] = makeCanvas(256, 256);
+    ctx.fillStyle = '#cfd6c7';
+    ctx.fillRect(0, 0, 256, 256);
+    // Subtle dark silhouettes of mixed trash pressing against the inside of the bag
+    const blobs: Array<[number, number, number, string]> = [
+      [68, 92, 46, 'rgba(65, 78, 58, 0.34)'],
+      [182, 118, 52, 'rgba(138, 72, 42, 0.28)'],
+      [118, 178, 56, 'rgba(42, 64, 92, 0.32)'],
+      [196, 198, 42, 'rgba(128, 96, 44, 0.3)'],
+      [58, 192, 44, 'rgba(72, 54, 48, 0.35)'],
+    ];
+    for (const [bx, by, br, col] of blobs) {
+      const g = ctx.createRadialGradient(bx, by, br * 0.1, bx, by, br);
+      g.addColorStop(0, col);
+      g.addColorStop(1, 'rgba(0,0,0,0)');
+      ctx.fillStyle = g;
+      ctx.fillRect(0, 0, 256, 256);
+    }
+    // Stretched polyethylene wrinkle streaks
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.42)';
+    ctx.lineWidth = 3;
+    for (let i = 0; i < 16; i++) {
+      const sx = (i * 23) % 256;
+      ctx.beginPath();
+      ctx.moveTo(sx, 0);
+      ctx.quadraticCurveTo(sx + ((i % 3) - 1) * 18, 128, sx - 8, 256);
+      ctx.stroke();
+    }
+    // Grime splatters on outside
+    ctx.fillStyle = 'rgba(56, 44, 24, 0.28)';
+    for (let i = 0; i < 45; i++) {
+      ctx.beginPath();
+      ctx.arc((i * 71 + 19) % 256, (i * 113 + 31) % 256, 2 + (i % 5), 0, Math.PI * 2);
+      ctx.fill();
+    }
+    return reg(finalizeColorTexture(c, aniso));
+  })();
+
   return {
     woodFloor,
     genkanTile,
@@ -834,9 +982,94 @@ export function createTextureLibrary(maxAnisotropy: number): TextureLibrary {
     shampooLabel,
     denimCloth,
     gokijet,
+    bathTile,
+    fusumaPaper,
+    keepsakeBoxLabel,
+    stuffedBagSkin,
     bagTextures,
     dispose: () => {
       allTextures.forEach((t) => t.dispose());
     },
   };
+}
+
+/**
+ * Generates the room-owner's handwritten-style "Lost Valuables Notice" taped onto
+ * the front of the entrance door for the current stage run.
+ */
+export function createDoorNoticeTexture(
+  valuables: ValuableDefinition[],
+  recoveredKinds: Set<string>,
+  maxAnisotropy: number,
+): THREE.CanvasTexture {
+  const [c, ctx] = makeCanvas(512, 640);
+
+  // Slightly crumpled cream memo paper
+  ctx.fillStyle = '#fbf4df';
+  ctx.fillRect(0, 0, 512, 640);
+  ctx.strokeStyle = '#d6c7a3';
+  ctx.lineWidth = 8;
+  ctx.strokeRect(4, 4, 504, 632);
+
+  // Green masking tape at top corners
+  ctx.fillStyle = 'rgba(74, 158, 92, 0.72)';
+  ctx.save();
+  ctx.translate(78, 22);
+  ctx.rotate(-0.18);
+  ctx.fillRect(-52, -16, 104, 32);
+  ctx.restore();
+  ctx.save();
+  ctx.translate(434, 22);
+  ctx.rotate(0.16);
+  ctx.fillRect(-52, -16, 104, 32);
+  ctx.restore();
+
+  // Header banner
+  ctx.fillStyle = '#b91c1c';
+  ctx.fillRect(28, 56, 456, 68);
+  ctx.fillStyle = '#ffffff';
+  ctx.font = '900 34px sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText('【部屋主よりお願い】', 256, 102);
+
+  ctx.fillStyle = '#1c1917';
+  ctx.font = 'bold 24px sans-serif';
+  ctx.fillText('以下の探し物を見つけてください！', 256, 162);
+
+  // List of randomly chosen valuables
+  ctx.textAlign = 'left';
+  let y = 218;
+  for (const v of valuables) {
+    const done = recoveredKinds.has(v.kind);
+    ctx.fillStyle = done ? 'rgba(22, 163, 74, 0.14)' : 'rgba(180, 83, 9, 0.1)';
+    ctx.fillRect(34, y - 34, 444, 88);
+    ctx.strokeStyle = done ? '#16a34a' : '#d97706';
+    ctx.lineWidth = 3;
+    ctx.strokeRect(34, y - 34, 444, 88);
+
+    ctx.fillStyle = done ? '#15803d' : '#1c1917';
+    ctx.font = '900 30px sans-serif';
+    ctx.fillText(done ? `✓ ${v.nameJa}（保護済）` : `・${v.nameJa}`, 52, y + 6);
+
+    ctx.fillStyle = '#57534e';
+    ctx.font = 'bold 17px sans-serif';
+    ctx.fillText(v.hintJa.slice(0, 26), 56, y + 38);
+    y += 106;
+  }
+
+  // Bottom warning box
+  ctx.fillStyle = '#fef2f2';
+  ctx.fillRect(28, 526, 456, 86);
+  ctx.strokeStyle = '#dc2626';
+  ctx.lineWidth = 4;
+  ctx.strokeRect(28, 526, 456, 86);
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#b91c1c';
+  ctx.font = '900 24px sans-serif';
+  ctx.fillText('見つけたら外の「拾い物回収BOX」へ！', 256, 564);
+  ctx.fillStyle = '#7f1d1d';
+  ctx.font = 'bold 21px sans-serif';
+  ctx.fillText('※誤ってゴミ箱に捨てると即終了！', 256, 598);
+
+  return finalizeColorTexture(c, Math.min(Math.max(maxAnisotropy, 1), 8));
 }
