@@ -8,7 +8,13 @@ import {
   mergeStageRecord,
   STAGES,
 } from './game/stages';
-import type { ActiveSkillId, GameHudState, SkillId, StageRecord } from './game/types';
+import type {
+  ActiveSkillId,
+  CleaningToolId,
+  GameHudState,
+  SkillId,
+  StageRecord,
+} from './game/types';
 
 const INITIAL_HUD: GameHudState = {
   phase: 'title',
@@ -33,6 +39,12 @@ const INITIAL_HUD: GameHudState = {
   holdingTrash: null,
   holdingGokijet: false,
   isSpraying: false,
+  cleaningMode: false,
+  activeCleaningTool: 'neutral_mop',
+  isCleaningAction: false,
+  stainsTotal: STAGES[0].stains.length,
+  stainsCleaned: 0,
+  stainsRemaining: STAGES[0].stains.length,
   totalBagsSealed: 0,
   binFillMap: {},
   binSealedMap: {},
@@ -194,6 +206,16 @@ export default function App() {
     engineRef.current?.activateSkill(skillId);
   }, []);
 
+  const handleSelectCleaningTool = useCallback((toolId: CleaningToolId) => {
+    blurActiveElement();
+    engineRef.current?.selectCleaningTool(toolId);
+  }, []);
+
+  const handleExitCleaningMode = useCallback(() => {
+    blurActiveElement();
+    engineRef.current?.exitCleaningMode();
+  }, []);
+
   const handleResetSkills = useCallback(() => {
     engineRef.current?.resetSkillsAndPoints();
   }, []);
@@ -235,6 +257,8 @@ export default function App() {
         onRestart={handleRestart}
         onUnlockSkill={handleUnlockSkill}
         onActivateSkill={handleActivateSkill}
+        onSelectCleaningTool={handleSelectCleaningTool}
+        onExitCleaningMode={handleExitCleaningMode}
         onResetSkills={handleResetSkills}
         onResumePointerLock={handleResumePointerLock}
       />

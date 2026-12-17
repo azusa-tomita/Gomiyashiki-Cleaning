@@ -12,7 +12,10 @@ import {
   ALL_VALUABLE_KINDS,
   BAG_VOLUME_CAPACITY,
   CATEGORY_META,
+  CLEANING_TOOL_ORDER,
+  CLEANING_TOOLS,
   DEFAULT_SKILLS,
+  evaluateCleaningMatch,
   getCarryCapacity,
   getColorSenseActiveTier,
   getInteractReach,
@@ -26,6 +29,7 @@ import {
   resolveEffectiveCategory,
   SKILL_DEFINITIONS,
   STAGES,
+  STAIN_DEFINITIONS,
   TRASH_DEFINITIONS,
   VALUABLE_DEFINITIONS,
 } from './stages';
@@ -36,6 +40,7 @@ import {
 } from './textures';
 import {
   createTrashModelFactory,
+  type CleaningToolRig,
   type CockroachRig,
   type GokijetRig,
   type SortingStationRig,
@@ -45,6 +50,8 @@ import {
 import type {
   ActiveSkillId,
   ActiveSkillRuntimeHud,
+  ChemicalResidue,
+  CleaningToolId,
   FeedbackToast,
   GameHudState,
   GamePhase,
@@ -56,6 +63,8 @@ import type {
   SkillLevels,
   SortPopupHud,
   StageConfig,
+  StainDefinition,
+  StainPlacementSpec,
   TrashCategory,
   TrashDefinition,
   TrashKind,
@@ -210,6 +219,33 @@ interface RoachInstance {
   hp: number;
   deathTimer: number;
   startleCooldown: number;
+}
+
+interface StainInstance {
+  id: number;
+  spec: StainPlacementSpec;
+  def: StainDefinition;
+  mesh: THREE.Mesh;
+  mat: THREE.MeshStandardMaterial;
+  senseMesh: THREE.Mesh;
+  senseMat: THREE.MeshBasicMaterial;
+  pos: THREE.Vector3;
+  normal: THREE.Vector3;
+  baseRadius: number;
+  spreadScale: number;
+  cleanProgress: number;
+  cleaned: boolean;
+  residue: ChemicalResidue;
+  rustReactLevel: number;
+}
+
+interface SparkleFlash {
+  mesh: THREE.Mesh;
+  mat: THREE.MeshBasicMaterial;
+  life: number;
+  maxLife: number;
+  baseScale: number;
+  active: boolean;
 }
 
 function detectSoftwareWebGL(): boolean {
@@ -367,9 +403,34 @@ export class CleaningGameEngine {
   private lookedBin: TrashCategory | null = null;
   private lookedGokijet = false;
   private lookedRoach: RoachInstance | null = null;
+  private lookedToolkit = false;
+  private lookedCleaningDock = false;
+  private lookedStain: StainInstance | null = null;
+  private lookedStainBlocked = false;
   private lastRaycastMs = 0;
   private lastHudEmitMs = 0;
-  private lastGrimeMs = 0;
+
+  // Interior Stain Cleaning System (Independent Cleaning Mode + 5 Chemical Tools)
+  private cleaningMode = false;
+  private activeCleaningTool: CleaningToolId = 'neutral_mop';
+  private isCleaningAction = false;
+  private cleaningToolkitGroup!: THREE.Group;
+  private cleaningToolkitMeshes: THREE.Object3D[] = [];
+  private cleaningToolRigs!: Record<CleaningToolId, CleaningToolRig>;
+  private stainPlaneGeo!: THREE.PlaneGeometry;
+  private stainSenseRingGeo!: THREE.RingGeometry;
+  private stains: StainInstance[] = [];
+  private stainHitMeshes: THREE.Object3D[] = [];
+  private sparkleFlashes: SparkleFlash[] = [];
+  private toolSwapAnim = 0;
+  private cleanSoundAcc = 0;
+  private cleanParticleAcc = 0;
+  private cleanHintCooldown = 0;
+  private stainsCleanedSinceSp = 0;
+  private stainsAllClearBonusAwarded = false;
+  private readonly _stainColorWhite = new THREE.Color(0xffffff);
+  private readonly _stainColorPurple = new THREE.Color(0xa855f7);
+  private readonly _unitZ = new THREE.Vector3(0, 0, 1);
 
   // Persistent progression & active skill runtime timers
   private saveData: PersistentSave;
@@ -545,6 +606,20 @@ export class CleaningGameEngine {
     });
     this.scene.add(this.gokijet.group);
 
+    // Outdoor Cleaning Toolkit Caddy (beside Gokijet crate at corridor dock)
+    this.cleaningToolkitGroup = this.factory.createCleaningToolkitMesh();
+    this.cleaningToolkitGroup.traverse((obj) => {
+      if ((obj as THREE.Mesh).isMesh) {
+        obj.userData.isCleaningToolkit = true;
+        this.cleaningToolkitMeshes.push(obj);
+      }
+    });
+    this.scene.add(this.cleaningToolkitGroup);
+
+    // Shared geometries for interactive wall/floor stains & Color Sense indicators
+    this.stainPlaneGeo = new THREE.PlaneGeometry(1, 1);
+    this.stainSenseRingGeo = new THREE.RingGeometry(0.45, 0.54, 28);
+
     // Attach first-person gloved cleaner hands to camera
     this.leftHandMesh = this.factory.createGlovedHand('left');
     this.leftHandMesh.position.set(-0.34, -0.32, -0.44);
@@ -555,6 +630,43 @@ export class CleaningGameEngine {
     this.rightHandMesh.position.set(0.34, -0.32, -0.44);
     this.rightHandMesh.rotation.set(0.24, -0.2, 0.14);
     this.handsRoot.add(this.rightHandMesh);
+
+    // Pre-build 5 first-person handheld Cleaning Tools attached to handsRoot
+    const toolRigMap = {} as Record<CleaningToolId, CleaningToolRig>;
+    for (const toolId of CLEANING_TOOL_ORDER) {
+      const rig = this.factory.createCleaningToolMesh(toolId);
+      rig.group.visible = false;
+      rig.group.position.set(0.24, -0.3, -0.44);
+      this.handsRoot.add(rig.group);
+      toolRigMap[toolId] = rig;
+    }
+    this.cleaningToolRigs = toolRigMap;
+
+    // Pre-allocated additive sparkle burst flash planes for 100% stain completion
+    for (let i = 0; i < 8; i++) {
+      const sMat = new THREE.MeshBasicMaterial({
+        map: this.textures.sparkleBurst,
+        color: 0xfffbeb,
+        transparent: true,
+        opacity: 0,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        side: THREE.DoubleSide,
+      });
+      const sMesh = new THREE.Mesh(this.stainPlaneGeo, sMat);
+      sMesh.visible = false;
+      sMesh.renderOrder = 7;
+      this.scene.add(sMesh);
+      this.sparkleFlashes.push({
+        mesh: sMesh,
+        mat: sMat,
+        life: 0,
+        maxLife: 0.65,
+        baseScale: 1,
+        active: false,
+      });
+    }
+
     this.camera.add(this.handsRoot);
 
     // Pre-allocated camera-space category rings for Color Sense on held & stacked items
@@ -846,6 +958,29 @@ export class CleaningGameEngine {
       this.skillTimers[sk].cooldownRem = 0;
     }
 
+    // Reset Cleaning Mode & place exterior Cleaning Toolkit on corridor dock pad
+    this.cleaningMode = false;
+    this.activeCleaningTool = 'neutral_mop';
+    this.isCleaningAction = false;
+    this.toolSwapAnim = 0;
+    this.cleanSoundAcc = 0;
+    this.cleanParticleAcc = 0;
+    this.cleanHintCooldown = 0;
+    this.stainsCleanedSinceSp = 0;
+    this.stainsAllClearBonusAwarded = false;
+    for (const toolId of CLEANING_TOOL_ORDER) {
+      this.cleaningToolRigs[toolId].group.visible = false;
+    }
+    this.cleaningToolkitGroup.visible = true;
+    this.cleaningToolkitGroup.position.copy(this.apartment.cleaningDockPos);
+    this.cleaningToolkitGroup.rotation.set(0, 0.18, 0);
+    this.cleaningToolkitGroup.scale.setScalar(1);
+    this.apartment.setCleaningDockHighlight(false);
+    for (const sf of this.sparkleFlashes) {
+      sf.active = false;
+      sf.mesh.visible = false;
+    }
+
     // Reset outdoor Gokijet onto cleaner's crate right outside the doorway
     this.scene.add(this.gokijet.group);
     this.gokijetPos.set(-1.12, 0.34, 3.28);
@@ -869,6 +1004,10 @@ export class CleaningGameEngine {
     this.lookedRoach = null;
     this.lookedDoor = false;
     this.lookedInteriorDoor = null;
+    this.lookedToolkit = false;
+    this.lookedCleaningDock = false;
+    this.lookedStain = null;
+    this.lookedStainBlocked = false;
     this.feedback = null;
     this.feedbackTimer = 0;
     this.sortPopup = null;
@@ -902,6 +1041,7 @@ export class CleaningGameEngine {
     this.spawnPackedTrashPile(found);
     this.spawnValuablesAndDoorNotice(found);
     this.spawnCockroaches(found);
+    this.spawnStageStains(found);
     this.applyColorSenseVisuals();
     this.emitHud();
   }
@@ -966,6 +1106,76 @@ export class CleaningGameEngine {
   public selectHandSlot(index: number) {
     if (this.heldItems.length === 0) return;
     this.activeHandIndex = ((index % this.heldItems.length) + this.heldItems.length) % this.heldItems.length;
+    this.emitHud();
+  }
+
+  public selectCleaningTool(toolId: CleaningToolId) {
+    if (!this.cleaningMode || this.phase !== 'playing') return;
+    if (this.activeCleaningTool === toolId) return;
+    this.cleaningToolRigs[this.activeCleaningTool].group.visible = false;
+    this.activeCleaningTool = toolId;
+    const nextRig = this.cleaningToolRigs[toolId];
+    nextRig.group.visible = true;
+    nextRig.group.position.set(0.24, -0.52, -0.44);
+    this.toolSwapAnim = 1;
+    this.sound.playToolSwap();
+    this.emitHud();
+  }
+
+  public enterCleaningMode() {
+    if (this.phase !== 'playing' || this.cleaningMode) return;
+    if (
+      this.holdingTrash ||
+      this.holdingValuable ||
+      this.holdingGokijet ||
+      this.heldItems.length > 0
+    ) {
+      this.sound.playWrong();
+      this.pushFeedback(
+        'wrong',
+        'ゴミやツールを持ったままでは清掃モードに入れません',
+        '先に手元のゴミやゴキジェットを片付けてからキットを取ろう',
+      );
+      this.emitHud();
+      return;
+    }
+    this.cleaningMode = true;
+    this.isCleaningAction = false;
+    this.cleaningToolkitGroup.visible = false;
+    this.apartment.setCleaningDockHighlight(true);
+    for (const id of CLEANING_TOOL_ORDER) {
+      this.cleaningToolRigs[id].group.visible = id === this.activeCleaningTool;
+    }
+    this.cleaningToolRigs[this.activeCleaningTool].group.position.set(0.24, -0.5, -0.44);
+    this.toolSwapAnim = 1;
+    this.sound.playToolSwap();
+    this.applyColorSenseVisuals();
+    this.pushFeedback(
+      'info',
+      '清掃モード開始！ 1〜5キー / ホイールで洗剤・ツール切替',
+      '左長押しで汚れを掃除 · Fキーまたは廊下の定位置クリックで片付けへ戻る',
+    );
+    this.emitHud();
+  }
+
+  public exitCleaningMode(silent = false) {
+    if (!this.cleaningMode) return;
+    this.cleaningMode = false;
+    this.isCleaningAction = false;
+    for (const id of CLEANING_TOOL_ORDER) {
+      this.cleaningToolRigs[id].group.visible = false;
+    }
+    this.cleaningToolkitGroup.visible = true;
+    this.apartment.setCleaningDockHighlight(false);
+    if (!silent) {
+      this.sound.playToolSwap();
+      this.pushFeedback(
+        'info',
+        '片付けモードに戻りました',
+        '清掃ツールキットを廊下の定位置に収納した',
+      );
+    }
+    this.applyColorSenseVisuals();
     this.emitHud();
   }
 
@@ -1857,16 +2067,189 @@ export class CleaningGameEngine {
     this.apartment.setDoorNoticeTexture(tex);
   }
 
+  private clearStains() {
+    for (const s of this.stains) {
+      this.scene.remove(s.mesh);
+      this.scene.remove(s.senseMesh);
+      s.mat.dispose();
+      s.senseMat.dispose();
+    }
+    this.stains = [];
+    this.stainHitMeshes = [];
+  }
+
+  private spawnStageStains(stage: StageConfig) {
+    this.clearStains();
+    const specs = stage.stains ?? [];
+    for (let i = 0; i < specs.length; i++) {
+      const spec = specs[i];
+      const def = STAIN_DEFINITIONS[spec.kind];
+      const normal = new THREE.Vector3(spec.nx, spec.ny, spec.nz).normalize();
+      const pos = new THREE.Vector3(spec.x, spec.y, spec.z);
+
+      const mat = new THREE.MeshStandardMaterial({
+        map: this.textures.stainTextures[spec.kind],
+        color: 0xffffff,
+        transparent: true,
+        opacity: 0.95,
+        roughness:
+          spec.kind === 'oil_grease'
+            ? 0.28
+            : spec.kind === 'water_scale'
+              ? 0.54
+              : spec.kind === 'rust'
+                ? 0.72
+                : 0.94,
+        metalness: spec.kind === 'rust' ? 0.18 : 0.02,
+        depthWrite: false,
+        polygonOffset: true,
+        polygonOffsetFactor: -2,
+        polygonOffsetUnits: -2,
+        side: THREE.DoubleSide,
+      });
+
+      const baseRadius = spec.radius ?? def.defaultRadius;
+      const mesh = new THREE.Mesh(this.stainPlaneGeo, mat);
+      mesh.position.copy(pos).addScaledVector(normal, 0.009);
+      const orientQuat = new THREE.Quaternion().setFromUnitVectors(this._unitZ, normal);
+      const spinQuat = new THREE.Quaternion().setFromAxisAngle(
+        normal,
+        (i * 1.37) % (Math.PI * 2),
+      );
+      mesh.quaternion.multiplyQuaternions(spinQuat, orientQuat);
+      mesh.scale.set(baseRadius * 2, baseRadius * 2, 1);
+      mesh.renderOrder = 2;
+      mesh.userData.stainId = i;
+      this.scene.add(mesh);
+
+      const properTool = CLEANING_TOOLS[def.properTool];
+      const senseMat = new THREE.MeshBasicMaterial({
+        color: properTool.colorNum,
+        transparent: true,
+        opacity: 0.88,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      });
+      const senseMesh = new THREE.Mesh(this.stainSenseRingGeo, senseMat);
+      senseMesh.position.copy(pos).addScaledVector(normal, 0.018);
+      senseMesh.quaternion.copy(orientQuat);
+      senseMesh.scale.set(baseRadius * 2.05, baseRadius * 2.05, 1);
+      senseMesh.visible = false;
+      senseMesh.renderOrder = 5;
+      this.scene.add(senseMesh);
+
+      this.stains.push({
+        id: i,
+        spec,
+        def,
+        mesh,
+        mat,
+        senseMesh,
+        senseMat,
+        pos,
+        normal,
+        baseRadius,
+        spreadScale: 1,
+        cleanProgress: 0,
+        cleaned: false,
+        residue: 'none',
+        rustReactLevel: 0,
+      });
+      this.stainHitMeshes.push(mesh);
+    }
+  }
+
+  private isStainBlockedByTrash(stain: StainInstance): boolean {
+    const effRadius = stain.baseRadius * stain.spreadScale;
+    const isFloor = Math.abs(stain.normal.y) > 0.55;
+    const checkX = isFloor ? stain.pos.x : stain.pos.x + stain.normal.x * 0.24;
+    const checkY = stain.pos.y;
+    const checkZ = isFloor ? stain.pos.z : stain.pos.z + stain.normal.z * 0.24;
+    const queryR = effRadius + 0.42;
+
+    const nearby = this.querySpatialGrid(
+      checkX - queryR,
+      checkX + queryR,
+      checkZ - queryR,
+      checkZ + queryR,
+    );
+    for (let i = 0; i < nearby.length; i++) {
+      const it = nearby[i];
+      if (it.state !== 'pile') continue;
+      const itemR = Math.max(it.halfW, it.halfD);
+      const dx = it.pos.x + it.centerOffsetX - checkX;
+      const dz = it.pos.z + it.centerOffsetZ - checkZ;
+      const reachR = isFloor ? effRadius * 0.86 + itemR : effRadius * 0.68 + itemR;
+      if (dx * dx + dz * dz > reachR * reachR) continue;
+      if (isFloor) {
+        if (it.pos.y <= checkY + 0.36 && it.pos.y + it.exactHeight >= checkY - 0.14) {
+          return true;
+        }
+      } else {
+        if (
+          it.pos.y <= checkY + effRadius * 0.68 &&
+          it.pos.y + it.exactHeight >= checkY - effRadius * 0.68
+        ) {
+          return true;
+        }
+      }
+    }
+
+    for (const bag of this.stuffedBags) {
+      if (bag.opened) continue;
+      const dx = bag.pos.x - checkX;
+      const dz = bag.pos.z - checkZ;
+      const r = effRadius * 0.8 + bag.radius;
+      if (dx * dx + dz * dz <= r * r) {
+        if (bag.pos.y <= checkY + effRadius + 0.3 && bag.pos.y + bag.height >= checkY - 0.25) {
+          return true;
+        }
+      }
+    }
+
+    for (const val of this.valuables) {
+      if (val.state !== 'world') continue;
+      const dx = val.pos.x - checkX;
+      const dz = val.pos.z - checkZ;
+      const r = effRadius * 0.78 + 0.18;
+      if (dx * dx + dz * dz <= r * r && Math.abs(val.pos.y - checkY) <= 0.35) {
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  private spawnSparkleFlash(pos: THREE.Vector3, normal: THREE.Vector3, size: number) {
+    const slot = this.sparkleFlashes.find((s) => !s.active);
+    if (!slot) return;
+    slot.active = true;
+    slot.life = 0;
+    slot.maxLife = 0.62;
+    slot.baseScale = Math.max(0.7, size);
+    slot.mesh.position.copy(pos).addScaledVector(normal, 0.035);
+    slot.mesh.quaternion.setFromUnitVectors(this._unitZ, normal);
+    slot.mesh.scale.setScalar(slot.baseScale * 0.35);
+    slot.mat.opacity = 1;
+    slot.mesh.visible = true;
+  }
+
   private applyColorSenseVisuals() {
     const tier = getColorSenseActiveTier(this.skills, this.skillTimers.colorSense.activeRem > 0);
     const showRoomRings = tier >= 1;
     const xRay = tier >= 2;
     for (const rm of this.ringBatches.values()) {
-      rm.visible = showRoomRings;
+      rm.visible = showRoomRings && !this.cleaningMode;
       const mat = rm.material as THREE.MeshBasicMaterial;
       mat.depthTest = !xRay;
       mat.opacity = xRay ? 0.88 : 0.94;
       mat.needsUpdate = true;
+    }
+    for (const st of this.stains) {
+      st.senseMesh.visible = !st.cleaned && showRoomRings;
+      st.senseMat.depthTest = !xRay;
+      st.senseMat.opacity = xRay ? 0.92 : 0.82;
+      st.senseMat.needsUpdate = true;
     }
   }
 
@@ -2674,8 +3057,14 @@ export class CleaningGameEngine {
     if (this.phase !== 'playing') return;
     const roachesLeft = this.roaches.filter((r) => r.state === 'alive').length;
     const valuablesLeft = this.valuables.filter((v) => v.state !== 'recovered').length;
+    const stainsLeft = this.stains.filter((s) => !s.cleaned).length;
 
-    if (this.clearedItems >= this.actualTotalItems && roachesLeft === 0 && valuablesLeft === 0) {
+    if (
+      this.clearedItems >= this.actualTotalItems &&
+      roachesLeft === 0 &&
+      valuablesLeft === 0 &&
+      stainsLeft === 0
+    ) {
       for (const cat of this.stage.activeCategories) {
         const remVol = this.binFillVolume.get(cat) ?? 0;
         if (remVol > 0) {
@@ -2686,6 +3075,7 @@ export class CleaningGameEngine {
       }
       this.phase = 'cleared';
       this.isSpraying = false;
+      this.isCleaningAction = false;
       this.openingBag = null;
       this.bagOpenProgress = 0;
       if (document.pointerLockElement === this.renderer.domElement) {
@@ -2695,7 +3085,7 @@ export class CleaningGameEngine {
       this.spawnBurst(this.playerPos.x, this.playerPos.y, this.playerPos.z - 1, 0xfacc15, 22);
       this.pushFeedback(
         'bag_full',
-        '完全清掃完了！ゴミ・探し物・ゴキブリすべて完璧！',
+        '完全清掃完了！ゴミ・探し物・ゴキブリ・汚れすべてピカピカ！',
         '獲得したスキルポイントで次の案件に向けて強化しよう',
       );
       this.emitHud();
@@ -2703,14 +3093,26 @@ export class CleaningGameEngine {
       this.pushFeedback(
         'valuable',
         `ゴミ分別完了！残り探し物 ${valuablesLeft}個 を回収BOXへ！`,
-        'ドア外の「拾い物回収BOX」に入れると清掃完了になります',
+        'ドア外の「拾い物回収BOX」に入れると清掃完了に近づきます',
       );
       this.emitHud();
     } else if (this.clearedItems >= this.actualTotalItems && roachesLeft > 0) {
       this.pushFeedback(
         'info',
         `ゴミ分別完了！残りゴキブリ ${roachesLeft}匹 を退治しよう`,
-        'ドアの外のゴキジェットを左長押しで持ち、右クリックで噴射！',
+        'ドア外のゴキジェットを左クリックで装備、右クリック長押しで噴射！',
+      );
+      this.emitHud();
+    } else if (
+      this.clearedItems >= this.actualTotalItems &&
+      valuablesLeft === 0 &&
+      roachesLeft === 0 &&
+      stainsLeft > 0
+    ) {
+      this.pushFeedback(
+        'info',
+        `ゴミ・探し物・害虫クリア！残り汚れ ${stainsLeft}箇所 を落とそう`,
+        '廊下の「清掃ツールキット」を取って壁・床の汚れを掃除すると完全クリア！',
       );
       this.emitHud();
     }
@@ -2801,7 +3203,7 @@ export class CleaningGameEngine {
     const idx = this.totalBagsSealed - 1;
     const col = idx % 5;
     const layer = Math.floor(idx / 5);
-    const end = new THREE.Vector3(-1.55 - col * 0.48, layer * 0.4, 3.24);
+    const end = new THREE.Vector3(-2.28 - col * 0.48, layer * 0.4, 3.24);
     this.sealedBagFlights.push({ mesh: bagMesh, start, end, progress: 0 });
 
     this.sound.playBagSealed();
@@ -2874,8 +3276,28 @@ export class CleaningGameEngine {
       if (this.phase === 'playing') {
         this.updateCrosshairTarget();
 
-        // While holding trash/valuable: second LMB click stacks it cleanly (or drops into bin/box if stack is full)
-        if (this.holdingTrash || this.holdingValuable) {
+        if (this.cleaningMode) {
+          if (this.lookedDoor) {
+            this.toggleEntranceDoor();
+          } else if (this.lookedInteriorDoor) {
+            this.toggleInteriorDoor(this.lookedInteriorDoor);
+          } else if (this.lookedCleaningDock) {
+            this.exitCleaningMode();
+          } else {
+            this.isCleaningAction = true;
+            if (this.lookedStain && this.lookedStainBlocked) {
+              this.sound.playWrong();
+              this.pushFeedback(
+                'wrong',
+                'ゴミをどかしてから掃除しよう！',
+                '汚れの上にあるゴミやゴミ袋を先に片付けてください（Fキーで片付けモードへ）',
+              );
+              this.cleanHintCooldown = 1.4;
+            }
+            this.emitHud();
+          }
+        } else if (this.holdingTrash || this.holdingValuable) {
+          // While holding trash/valuable: second LMB click stacks it cleanly (or drops into bin/box if stack is full)
           const capacity = getCarryCapacity(this.skills);
           if (this.heldItems.length < capacity) {
             this.stackHoldingTrash();
@@ -2907,6 +3329,8 @@ export class CleaningGameEngine {
             this.toggleEntranceDoor();
           } else if (this.lookedInteriorDoor) {
             this.toggleInteriorDoor(this.lookedInteriorDoor);
+          } else if (this.lookedToolkit) {
+            this.enterCleaningMode();
           } else if (this.lookedStuffedBag && !this.lookedStuffedBag.opened) {
             this.openingBag = this.lookedStuffedBag;
             this.bagOpenProgress = 0;
@@ -2923,6 +3347,13 @@ export class CleaningGameEngine {
             this.tryDropStackedIntoKeepsakeBox();
           } else if (this.lookedBin && this.heldItems.length > 0) {
             this.tryDropStackedIntoBin(this.lookedBin);
+          } else if (this.lookedStain) {
+            this.pushFeedback(
+              'info',
+              `${this.lookedStain.def.nameJa}を発見！`,
+              '玄関外（廊下左）の「清掃ツールキット」を取ると掃除できます',
+            );
+            this.emitHud();
           }
         }
       }
@@ -2938,6 +3369,9 @@ export class CleaningGameEngine {
 
     if (e.button === 2 && this.phase === 'playing') {
       e.preventDefault();
+      if (this.cleaningMode) {
+        return;
+      }
       if (this.holdingGokijet) {
         this.isSpraying = true;
         this.emitHud();
@@ -2975,6 +3409,10 @@ export class CleaningGameEngine {
   private handleMouseUp = (e: MouseEvent) => {
     if (e.button === 0) {
       this.isDragLooking = false;
+      if (this.isCleaningAction) {
+        this.isCleaningAction = false;
+        this.emitHud();
+      }
       if (this.openingBag) {
         this.openingBag.mesh.scale.setScalar(1);
         this.openingBag = null;
@@ -2991,8 +3429,16 @@ export class CleaningGameEngine {
   };
 
   private handleWheel = (e: WheelEvent) => {
-    if (this.phase !== 'playing' || this.heldItems.length <= 1) return;
+    if (this.phase !== 'playing') return;
     const dir = e.deltaY > 0 ? 1 : -1;
+    if (this.cleaningMode) {
+      const curIdx = CLEANING_TOOL_ORDER.indexOf(this.activeCleaningTool);
+      const nextIdx =
+        (curIdx + dir + CLEANING_TOOL_ORDER.length) % CLEANING_TOOL_ORDER.length;
+      this.selectCleaningTool(CLEANING_TOOL_ORDER[nextIdx]);
+      return;
+    }
+    if (this.heldItems.length <= 1) return;
     this.selectHandSlot(this.activeHandIndex + dir);
   };
 
@@ -3002,8 +3448,12 @@ export class CleaningGameEngine {
 
     if (this.phase === 'title' || this.phase === 'gameover') return;
 
-    // R key (or Shift): Toggle Headlamp ON / OFF
-    if ((e.code === 'KeyR' || e.code === 'ShiftLeft' || e.code === 'ShiftRight') && !e.repeat) {
+    // R key: Always toggle Headlamp ON / OFF (Shift also toggles outside Cleaning Mode)
+    if (
+      (e.code === 'KeyR' ||
+        (!this.cleaningMode && (e.code === 'ShiftLeft' || e.code === 'ShiftRight'))) &&
+      !e.repeat
+    ) {
       this.toggleHeadlamp();
       return;
     }
@@ -3021,7 +3471,47 @@ export class CleaningGameEngine {
 
     if (this.phase !== 'playing') return;
 
-    // 1 - 9 Keys: Activate Timed Skills (with Duration & Cooldown)
+    // Z / X / C Keys: Activate Timed Skills in BOTH Normal & Cleaning Modes!
+    if (!e.repeat && (e.code === 'KeyZ' || e.code === 'KeyX' || e.code === 'KeyC')) {
+      const sIdx = e.code === 'KeyZ' ? 0 : e.code === 'KeyX' ? 1 : 2;
+      const skillId = ACTIVE_SKILL_ORDER[sIdx];
+      if (skillId) {
+        this.activateSkill(skillId);
+      }
+      return;
+    }
+
+    // Cleaning Mode: 1-5 switch tools, Shift+1-3 triggers skills, F/G exits Cleaning Mode
+    if (this.cleaningMode) {
+      if (!e.repeat && /^Digit[1-5]$/.test(e.code)) {
+        const idx = Number(e.code.replace('Digit', '')) - 1;
+        if (e.shiftKey) {
+          const skillId = ACTIVE_SKILL_ORDER[idx];
+          if (skillId) this.activateSkill(skillId);
+        } else {
+          const toolId = CLEANING_TOOL_ORDER[idx];
+          if (toolId) this.selectCleaningTool(toolId);
+        }
+        return;
+      }
+      if (!e.repeat && (e.code === 'KeyF' || e.code === 'KeyG')) {
+        this.exitCleaningMode();
+        return;
+      }
+      if (!e.repeat && e.code === 'KeyE') {
+        if (this.lookedDoor) {
+          this.toggleEntranceDoor();
+        } else if (this.lookedInteriorDoor) {
+          this.toggleInteriorDoor(this.lookedInteriorDoor);
+        } else if (this.lookedCleaningDock) {
+          this.exitCleaningMode();
+        }
+        return;
+      }
+      return;
+    }
+
+    // Normal Mode: 1 - 9 Keys Activate Timed Skills
     if (!e.repeat && /^Digit[1-9]$/.test(e.code)) {
       const idx = Number(e.code.replace('Digit', '')) - 1;
       const skillId = ACTIVE_SKILL_ORDER[idx];
@@ -3038,6 +3528,8 @@ export class CleaningGameEngine {
         this.toggleEntranceDoor();
       } else if (this.lookedInteriorDoor) {
         this.toggleInteriorDoor(this.lookedInteriorDoor);
+      } else if (this.lookedToolkit) {
+        this.enterCleaningMode();
       } else if (this.lookedKeepsakeBox && this.heldItems.length > 0) {
         this.tryDropStackedIntoKeepsakeBox();
       } else if (this.lookedBin && this.heldItems.length > 0) {
@@ -3091,6 +3583,10 @@ export class CleaningGameEngine {
       this.lookedRoach = null;
       this.lookedDoor = false;
       this.lookedInteriorDoor = null;
+      this.lookedToolkit = false;
+      this.lookedCleaningDock = false;
+      this.lookedStain = null;
+      this.lookedStainBlocked = false;
       return;
     }
 
@@ -3108,6 +3604,9 @@ export class CleaningGameEngine {
     let nextRoach: RoachInstance | null = null;
     let nextDoor = false;
     let nextInteriorDoor: InteractiveInteriorDoor | null = null;
+    let nextToolkit = false;
+    let nextCleaningDock = false;
+    let nextStain: StainInstance | null = null;
 
     const resetNonWinner = () => {
       nextBin = null;
@@ -3119,6 +3618,9 @@ export class CleaningGameEngine {
       nextRoach = null;
       nextDoor = false;
       nextInteriorDoor = null;
+      nextToolkit = false;
+      nextCleaningDock = false;
+      nextStain = null;
     };
 
     // 0A. Entrance Door (also occludes interior items when closed!)
@@ -3139,111 +3641,167 @@ export class CleaningGameEngine {
       }
     }
 
-    // 1. Outdoor sorting bins
-    const binHits = this.raycaster.intersectObjects(this.binProxies, false);
-    if (binHits.length > 0 && binHits[0].distance < bestDist) {
-      bestDist = binHits[0].distance;
-      resetNonWinner();
-      nextBin = binHits[0].object.userData.binCategory as TrashCategory;
-    }
-
-    // 1B. Outdoor Keepsake Recovery Box (拾い物回収BOX)
-    const boxHits = this.raycaster.intersectObjects(this.apartment.keepsakeBoxProxies, false);
-    if (boxHits.length > 0 && boxHits[0].distance < bestDist) {
-      bestDist = boxHits[0].distance;
-      resetNonWinner();
-      nextKeepsakeBox = true;
-    }
-
-    // 2. Outdoor Gokijet spray can
-    if (!this.holdingGokijet) {
-      const gokiHits = this.raycaster.intersectObjects(this.gokijetMeshes, false);
-      if (gokiHits.length > 0 && gokiHits[0].distance < bestDist) {
-        bestDist = gokiHits[0].distance;
+    if (this.cleaningMode) {
+      // Cleaning Mode: Dock pad (to return kit) + interactive stains only (prevents accidental trash pickup!)
+      const dockHits = this.raycaster.intersectObjects(this.apartment.cleaningDockProxies, false);
+      if (dockHits.length > 0 && dockHits[0].distance < bestDist) {
+        bestDist = dockHits[0].distance;
         resetNonWinner();
-        nextGokijet = true;
+        nextCleaningDock = true;
       }
-    }
 
-    // 3. Living cockroaches
-    const roachHits = this.raycaster.intersectObjects(this.roachMeshes, false);
-    for (const h of roachHits) {
-      if (h.distance >= bestDist) break;
-      const rid = h.object.userData.roachId as number | undefined;
-      if (rid === undefined) continue;
-      const r = this.roaches[rid];
-      if (r && r.state === 'alive') {
-        bestDist = h.distance;
-        resetNonWinner();
-        nextRoach = r;
-        break;
-      }
-    }
-
-    const handsFree = !this.holdingTrash && !this.holdingValuable && !this.holdingGokijet;
-
-    // 4. Room-Owner Lost Valuables
-    if (handsFree && this.valuableHitMeshes.length > 0) {
-      const valHits = this.raycaster.intersectObjects(this.valuableHitMeshes, false);
-      for (const h of valHits) {
-        if (h.distance >= bestDist) break;
-        const vid = h.object.userData.valuableId as number | undefined;
-        if (vid === undefined) continue;
-        const v = this.valuables[vid];
-        if (v && v.state === 'world') {
-          bestDist = h.distance;
-          resetNonWinner();
-          nextValuable = v;
-          break;
-        }
-      }
-    }
-
-    // 5. Stuffed Tied Garbage Bags
-    if (handsFree && this.stuffedBagHitMeshes.length > 0) {
-      const bagHits = this.raycaster.intersectObjects(this.stuffedBagHitMeshes, false);
-      for (const h of bagHits) {
-        if (h.distance >= bestDist) break;
-        const bid = h.object.userData.stuffedBagId as number | undefined;
-        if (bid === undefined) continue;
-        const b = this.stuffedBags[bid];
-        if (b && !b.opened) {
-          bestDist = h.distance;
-          resetNonWinner();
-          nextBag = b;
-          break;
-        }
-      }
-    }
-
-    // 6. Spatial-grid exact Box3 raycast against nearby loose trash
-    if (handsFree) {
-      const ray = this.raycaster.ray;
-      const queryR = reach + 0.55;
-      const nearby = this.querySpatialGrid(
-        this.camera.position.x - queryR,
-        this.camera.position.x + queryR,
-        this.camera.position.z - queryR,
-        this.camera.position.z + queryR,
-      );
-      for (let i = 0; i < nearby.length; i++) {
-        const item = nearby[i];
-        if (item.state !== 'pile') continue;
-        const cx = item.pos.x + item.centerOffsetX;
-        const cz = item.pos.z + item.centerOffsetZ;
-        this._rayBox.min.set(cx - item.halfW * 0.96, item.pos.y, cz - item.halfD * 0.96);
-        this._rayBox.max.set(cx + item.halfW * 0.96, item.pos.y + item.exactHeight, cz + item.halfD * 0.96);
-        const hit = ray.intersectBox(this._rayBox, this._rayHitPt);
-        if (hit) {
-          const d = this.camera.position.distanceTo(hit);
-          if (d <= reach && d < bestDist) {
-            bestDist = d;
+      if (this.stainHitMeshes.length > 0) {
+        const stainHits = this.raycaster.intersectObjects(this.stainHitMeshes, false);
+        for (const h of stainHits) {
+          if (h.distance >= bestDist) break;
+          const sid = h.object.userData.stainId as number | undefined;
+          if (sid === undefined) continue;
+          const st = this.stains[sid];
+          if (st && !st.cleaned) {
+            bestDist = h.distance;
             resetNonWinner();
-            nextTrash = item;
+            nextStain = st;
+            break;
+          }
+        }
+      }
+    } else {
+      // Normal Sorting Mode
+      // 1. Outdoor sorting bins
+      const binHits = this.raycaster.intersectObjects(this.binProxies, false);
+      if (binHits.length > 0 && binHits[0].distance < bestDist) {
+        bestDist = binHits[0].distance;
+        resetNonWinner();
+        nextBin = binHits[0].object.userData.binCategory as TrashCategory;
+      }
+
+      // 1B. Outdoor Keepsake Recovery Box (拾い物回収BOX)
+      const boxHits = this.raycaster.intersectObjects(this.apartment.keepsakeBoxProxies, false);
+      if (boxHits.length > 0 && boxHits[0].distance < bestDist) {
+        bestDist = boxHits[0].distance;
+        resetNonWinner();
+        nextKeepsakeBox = true;
+      }
+
+      // 1C. Outdoor Cleaning Toolkit Caddy
+      if (this.cleaningToolkitGroup.visible) {
+        const kitHits = this.raycaster.intersectObjects(this.cleaningToolkitMeshes, false);
+        if (kitHits.length > 0 && kitHits[0].distance < bestDist) {
+          bestDist = kitHits[0].distance;
+          resetNonWinner();
+          nextToolkit = true;
+        }
+      }
+
+      // 2. Outdoor Gokijet spray can
+      if (!this.holdingGokijet) {
+        const gokiHits = this.raycaster.intersectObjects(this.gokijetMeshes, false);
+        if (gokiHits.length > 0 && gokiHits[0].distance < bestDist) {
+          bestDist = gokiHits[0].distance;
+          resetNonWinner();
+          nextGokijet = true;
+        }
+      }
+
+      // 3. Living cockroaches
+      const roachHits = this.raycaster.intersectObjects(this.roachMeshes, false);
+      for (const h of roachHits) {
+        if (h.distance >= bestDist) break;
+        const rid = h.object.userData.roachId as number | undefined;
+        if (rid === undefined) continue;
+        const r = this.roaches[rid];
+        if (r && r.state === 'alive') {
+          bestDist = h.distance;
+          resetNonWinner();
+          nextRoach = r;
+          break;
+        }
+      }
+
+      const handsFree = !this.holdingTrash && !this.holdingValuable && !this.holdingGokijet;
+
+      // 4. Room-Owner Lost Valuables
+      if (handsFree && this.valuableHitMeshes.length > 0) {
+        const valHits = this.raycaster.intersectObjects(this.valuableHitMeshes, false);
+        for (const h of valHits) {
+          if (h.distance >= bestDist) break;
+          const vid = h.object.userData.valuableId as number | undefined;
+          if (vid === undefined) continue;
+          const v = this.valuables[vid];
+          if (v && v.state === 'world') {
+            bestDist = h.distance;
+            resetNonWinner();
+            nextValuable = v;
+            break;
+          }
+        }
+      }
+
+      // 5. Stuffed Tied Garbage Bags
+      if (handsFree && this.stuffedBagHitMeshes.length > 0) {
+        const bagHits = this.raycaster.intersectObjects(this.stuffedBagHitMeshes, false);
+        for (const h of bagHits) {
+          if (h.distance >= bestDist) break;
+          const bid = h.object.userData.stuffedBagId as number | undefined;
+          if (bid === undefined) continue;
+          const b = this.stuffedBags[bid];
+          if (b && !b.opened) {
+            bestDist = h.distance;
+            resetNonWinner();
+            nextBag = b;
+            break;
+          }
+        }
+      }
+
+      // 6. Spatial-grid exact Box3 raycast against nearby loose trash
+      if (handsFree) {
+        const ray = this.raycaster.ray;
+        const queryR = reach + 0.55;
+        const nearby = this.querySpatialGrid(
+          this.camera.position.x - queryR,
+          this.camera.position.x + queryR,
+          this.camera.position.z - queryR,
+          this.camera.position.z + queryR,
+        );
+        for (let i = 0; i < nearby.length; i++) {
+          const item = nearby[i];
+          if (item.state !== 'pile') continue;
+          const cx = item.pos.x + item.centerOffsetX;
+          const cz = item.pos.z + item.centerOffsetZ;
+          this._rayBox.min.set(cx - item.halfW * 0.96, item.pos.y, cz - item.halfD * 0.96);
+          this._rayBox.max.set(cx + item.halfW * 0.96, item.pos.y + item.exactHeight, cz + item.halfD * 0.96);
+          const hit = ray.intersectBox(this._rayBox, this._rayHitPt);
+          if (hit) {
+            const d = this.camera.position.distanceTo(hit);
+            if (d <= reach && d < bestDist) {
+              bestDist = d;
+              resetNonWinner();
+              nextTrash = item;
+            }
+          }
+        }
+      }
+
+      // 7. Inspect exposed stains even in Normal Mode (so player notices stains & grabs the toolkit)
+      if (handsFree && this.stainHitMeshes.length > 0) {
+        const stainHits = this.raycaster.intersectObjects(this.stainHitMeshes, false);
+        for (const h of stainHits) {
+          if (h.distance >= bestDist) break;
+          const sid = h.object.userData.stainId as number | undefined;
+          if (sid === undefined) continue;
+          const st = this.stains[sid];
+          if (st && !st.cleaned) {
+            bestDist = h.distance;
+            resetNonWinner();
+            nextStain = st;
+            break;
           }
         }
       }
     }
+
+    const nextStainBlocked = nextStain ? this.isStainBlockedByTrash(nextStain) : false;
 
     const prevTrash = this.lookedTrash;
     const changed =
@@ -3255,7 +3813,11 @@ export class CleaningGameEngine {
       nextGokijet !== this.lookedGokijet ||
       nextRoach !== this.lookedRoach ||
       nextDoor !== this.lookedDoor ||
-      nextInteriorDoor !== this.lookedInteriorDoor;
+      nextInteriorDoor !== this.lookedInteriorDoor ||
+      nextToolkit !== this.lookedToolkit ||
+      nextCleaningDock !== this.lookedCleaningDock ||
+      nextStain !== this.lookedStain ||
+      nextStainBlocked !== this.lookedStainBlocked;
 
     this.lookedTrash = nextTrash;
     this.lookedStuffedBag = nextBag;
@@ -3266,6 +3828,10 @@ export class CleaningGameEngine {
     this.lookedRoach = nextRoach;
     this.lookedDoor = nextDoor;
     this.lookedInteriorDoor = nextInteriorDoor;
+    this.lookedToolkit = nextToolkit;
+    this.lookedCleaningDock = nextCleaningDock;
+    this.lookedStain = nextStain;
+    this.lookedStainBlocked = nextStainBlocked;
 
     if (prevTrash !== nextTrash) {
       if (prevTrash && prevTrash.state === 'pile') this.activeTrashItems.add(prevTrash);
@@ -3423,11 +3989,12 @@ export class CleaningGameEngine {
       }
       const hasAnimatingGauge =
         this.openingBag !== null ||
+        this.isCleaningAction ||
         ACTIVE_SKILL_ORDER.some(
           (sid) =>
             this.skillTimers[sid].activeRem > 0 || this.skillTimers[sid].cooldownRem > 0,
         );
-      const hudIntervalMs = hasAnimatingGauge ? 30 : 220;
+      const hudIntervalMs = hasAnimatingGauge ? 35 : 220;
       if (nowMs - this.lastHudEmitMs > hudIntervalMs && this.phase === 'playing') {
         this.lastHudEmitMs = nowMs;
         this.emitHud();
@@ -3560,22 +4127,18 @@ export class CleaningGameEngine {
       }
     }
 
-    // 4. Throttled spatial floor grime fade
-    const nowGrimeMs = performance.now();
-    if (nowGrimeMs - this.lastGrimeMs > 240) {
-      this.lastGrimeMs = nowGrimeMs;
-      for (const decal of this.apartment.grimeDecals) {
-        const nearbyItems = this.querySpatialGrid(
-          decal.x - 1.15,
-          decal.x + 1.15,
-          decal.z - 1.15,
-          decal.z + 1.15,
-        );
-        const nearby = Math.min(nearbyItems.length, 3);
-        const targetOp = decal.baseOpacity * (0.45 + 0.55 * (nearby / 3));
-        decal.currentOpacity = THREE.MathUtils.damp(decal.currentOpacity, targetOp, 6.0, 0.24);
-        (decal.mesh.material as THREE.MeshStandardMaterial).opacity = decal.currentOpacity;
-      }
+    // 4. Interior Stain Cleaning Simulation & Toolkit Hover Polish (no auto-fade!)
+    if (this.cleanHintCooldown > 0) {
+      this.cleanHintCooldown = Math.max(0, this.cleanHintCooldown - dt);
+    }
+    if (this.cleaningToolkitGroup.visible) {
+      const kitHoverScale = this.lookedToolkit ? 1.06 : 1.0;
+      this.cleaningToolkitGroup.scale.setScalar(
+        THREE.MathUtils.damp(this.cleaningToolkitGroup.scale.x, kitHoverScale, 12, dt),
+      );
+    }
+    if (this.phase === 'playing' && !this.uiModalOpen) {
+      this.updateCleaningModeVisualsAndAction(dt, elapsed);
     }
 
     // 5. Update outdoor swelling trash bags smoothly
@@ -4102,6 +4665,341 @@ export class CleaningGameEngine {
       sp.mesh.scale.setScalar(0.55 + t * 2.4);
       (sp.mesh.material as THREE.MeshBasicMaterial).opacity = (1 - t) * 0.58;
     }
+
+    // 10. Sparkle completion flash planes
+    for (const sf of this.sparkleFlashes) {
+      if (!sf.active) continue;
+      sf.life += dt;
+      const t = sf.life / sf.maxLife;
+      if (t >= 1) {
+        sf.active = false;
+        sf.mesh.visible = false;
+        continue;
+      }
+      const easeOut = 1 - Math.pow(1 - t, 3);
+      sf.mesh.scale.setScalar(sf.baseScale * (0.35 + easeOut * 1.15));
+      sf.mat.opacity = t < 0.22 ? t / 0.22 : Math.max(0, 1 - (t - 0.22) / 0.78);
+    }
+  }
+
+  private emitCleaningMist(
+    origin: THREE.Vector3,
+    dir: THREE.Vector3,
+    hexColor: number,
+    speed: number,
+    spread: number,
+  ) {
+    const slot = this.sprayParticles.find((p) => !p.active);
+    if (!slot) return;
+    slot.active = true;
+    slot.life = 0;
+    slot.maxLife = 0.24 + Math.random() * 0.16;
+    slot.mesh.position.copy(origin);
+    slot.mesh.visible = true;
+    slot.mesh.scale.setScalar(0.45);
+    (slot.mesh.material as THREE.MeshBasicMaterial).color.setHex(hexColor);
+    slot.vel.set(
+      dir.x * speed + (Math.random() - 0.5) * spread,
+      dir.y * speed + (Math.random() - 0.5) * spread,
+      dir.z * speed + (Math.random() - 0.5) * spread,
+    );
+  }
+
+  private updateCleaningModeVisualsAndAction(dt: number, elapsed: number) {
+    // Animate left/right hands nicely when in Cleaning Mode
+    if (this.cleaningMode) {
+      this.leftHandMesh.position.y = THREE.MathUtils.damp(this.leftHandMesh.position.y, -0.44, 14, dt);
+      this.rightHandMesh.position.y = THREE.MathUtils.damp(this.rightHandMesh.position.y, -0.35, 14, dt);
+    } else {
+      this.leftHandMesh.position.y = THREE.MathUtils.damp(this.leftHandMesh.position.y, -0.32, 14, dt);
+      this.rightHandMesh.position.y = THREE.MathUtils.damp(this.rightHandMesh.position.y, -0.32, 14, dt);
+      return;
+    }
+
+    const rig = this.cleaningToolRigs[this.activeCleaningTool];
+    if (!rig) return;
+    this.toolSwapAnim = Math.max(0, this.toolSwapAnim - dt * 5.2);
+
+    const isSprayer =
+      this.activeCleaningTool === 'alkaline_spray' ||
+      this.activeCleaningTool === 'chlorine_spray';
+    const isScraper = this.activeCleaningTool === 'rust_scraper';
+
+    let targetX = 0.24;
+    let targetY = -0.31 - this.toolSwapAnim * 0.16;
+    let targetZ = -0.44;
+    let targetRotX = 0.04;
+    let targetRotY = -0.08;
+    let targetRotZ = 0.04;
+
+    if (this.isCleaningAction) {
+      if (isSprayer) {
+        targetX = 0.2 + Math.sin(elapsed * 22) * 0.008;
+        targetY = -0.27 + Math.cos(elapsed * 26) * 0.006;
+        targetZ = -0.49 + Math.sin(elapsed * 20) * 0.012;
+        targetRotX = -0.14;
+        targetRotY = 0.04;
+      } else if (isScraper) {
+        const stroke = Math.sin(elapsed * 22);
+        targetX = 0.14 + Math.cos(elapsed * 11) * 0.045;
+        targetY = -0.26 + Math.abs(stroke) * 0.025;
+        targetZ = -0.52 + stroke * 0.065;
+        targetRotX = -0.26 + stroke * 0.14;
+        targetRotY = 0.12;
+      } else {
+        // Mop / Brush rhythmic figure-8 scrubbing
+        targetX = 0.12 + Math.sin(elapsed * 16) * 0.095;
+        targetY = -0.26 + Math.sin(elapsed * 32) * 0.032;
+        targetZ = -0.52 + Math.cos(elapsed * 16) * 0.045;
+        targetRotX = -0.18;
+        targetRotY = Math.sin(elapsed * 16) * 0.18;
+        targetRotZ = Math.cos(elapsed * 16) * 0.12;
+      }
+    }
+
+    rig.group.position.x = THREE.MathUtils.damp(rig.group.position.x, targetX, 18, dt);
+    rig.group.position.y = THREE.MathUtils.damp(rig.group.position.y, targetY, 18, dt);
+    rig.group.position.z = THREE.MathUtils.damp(rig.group.position.z, targetZ, 18, dt);
+    rig.group.rotation.x = THREE.MathUtils.damp(rig.group.rotation.x, targetRotX, 18, dt);
+    rig.group.rotation.y = THREE.MathUtils.damp(rig.group.rotation.y, targetRotY, 18, dt);
+    rig.group.rotation.z = THREE.MathUtils.damp(rig.group.rotation.z, targetRotZ, 18, dt);
+
+    if (!this.isCleaningAction) return;
+
+    const toolDef = CLEANING_TOOLS[this.activeCleaningTool];
+    const stain = this.lookedStain;
+
+    // Emit ambient spray mist when holding trigger on spray bottles even slightly off-stain
+    this.cleanParticleAcc += dt;
+    if (isSprayer && this.cleanParticleAcc >= 0.035 && (!stain || stain.cleaned)) {
+      this.cleanParticleAcc = 0;
+      rig.tipAnchor.getWorldPosition(this._vecA);
+      this._vecC.set(0, 0, -1).applyQuaternion(this.camera.quaternion).normalize();
+      this.emitCleaningMist(
+        this._vecA,
+        this._vecC,
+        this.activeCleaningTool === 'chlorine_spray' ? 0xecfccb : 0xfef3c7,
+        4.2,
+        0.7,
+      );
+    }
+
+    if (!stain || stain.cleaned) return;
+
+    // Trash occlusion guard
+    const blocked = this.isStainBlockedByTrash(stain);
+    this.lookedStainBlocked = blocked;
+    if (blocked) {
+      if (this.cleanHintCooldown <= 0) {
+        this.cleanHintCooldown = 1.4;
+        this.sound.playWrong();
+        this.pushFeedback(
+          'wrong',
+          'ゴミをどかしてから掃除しよう！',
+          '汚れの上にあるゴミやゴミ袋を先に片付けてください（Fキーで片付けモードへ）',
+        );
+        this.emitHud();
+      }
+      return;
+    }
+
+    const match = evaluateCleaningMatch(
+      stain.spec.kind,
+      this.activeCleaningTool,
+      stain.residue,
+    );
+
+    // 1. "まぜるな危険！" Acid + Chlorine Danger Mix Block!
+    if (match.outcome === 'danger_mix') {
+      if (this.cleanHintCooldown <= 0) {
+        this.cleanHintCooldown = 1.6;
+        this.sound.playHazardWarning();
+        this.pushFeedback(
+          'wrong',
+          'まぜるな危険！酸性洗剤と塩素系洗剤は同時に使えません！',
+          match.hintJa ?? '一度「1: 中性洗剤＋モップ」で拭き取って洗い流してから使おう',
+        );
+        this.emitHud();
+      }
+      if (this.cleanParticleAcc >= 0.05) {
+        this.cleanParticleAcc = 0;
+        this.emitCleaningMist(stain.pos, stain.normal, 0xbef264, 1.35, 0.9);
+      }
+      return;
+    }
+
+    // Neutral mop rinses acid / chlorine residue safely!
+    if (this.activeCleaningTool === 'neutral_mop' && stain.residue !== 'none') {
+      stain.residue = 'none';
+      if (match.outcome !== 'optimal' && this.cleanHintCooldown <= 0) {
+        this.cleanHintCooldown = 1.4;
+        this.pushFeedback(
+          'info',
+          '中性洗剤で洗剤残りをしっかり拭き取った！',
+          'これで安全に別の洗剤へ切り替えられます',
+        );
+      }
+    }
+
+    const isEffective = match.outcome === 'optimal';
+
+    // Audio cadence
+    this.cleanSoundAcc += dt;
+    const soundInterval = isSprayer ? 0.13 : isScraper ? 0.14 : 0.16;
+    if (this.cleanSoundAcc >= soundInterval) {
+      this.cleanSoundAcc = 0;
+      if (isSprayer) {
+        this.sound.playCleanSpray(this.activeCleaningTool === 'chlorine_spray', isEffective);
+      } else if (isScraper) {
+        this.sound.playCleanScrape(isEffective);
+      } else {
+        this.sound.playCleanScrub(isEffective);
+      }
+    }
+
+    // Apply cleaning progress or stain spread
+    if (isEffective) {
+      stain.cleanProgress = Math.min(1, stain.cleanProgress + match.ratePerSec * dt);
+      if (this.activeCleaningTool === 'acid_brush') {
+        stain.residue = 'acid';
+      } else if (this.activeCleaningTool === 'chlorine_spray') {
+        stain.residue = 'chlorine';
+      }
+      // Rust purple chemical reaction!
+      if (stain.spec.kind === 'rust' && this.activeCleaningTool === 'rust_scraper') {
+        stain.rustReactLevel = Math.min(1, stain.rustReactLevel + dt * 2.3);
+        stain.mat.color.lerpColors(
+          this._stainColorWhite,
+          this._stainColorPurple,
+          stain.rustReactLevel,
+        );
+      }
+    } else {
+      stain.cleanProgress = Math.min(0.9, stain.cleanProgress + match.ratePerSec * dt);
+      if (match.outcome === 'spread' && match.spreadPerSec > 0) {
+        stain.spreadScale = Math.min(1.36, stain.spreadScale + match.spreadPerSec * dt);
+      }
+      if (match.hintJa && this.cleanHintCooldown <= 0) {
+        this.cleanHintCooldown = 1.9;
+        this.pushFeedback(
+          match.outcome === 'spread' ? 'wrong' : 'info',
+          match.outcome === 'spread'
+            ? '汚れが広がってしまった！洗剤の組み合わせを見直そう'
+            : 'あまり落ちない…別の洗剤を試してみよう',
+          match.hintJa,
+        );
+        this.emitHud();
+      }
+    }
+
+    // Update stain visual scale & opacity
+    const dissolveScale = 1 - stain.cleanProgress * 0.16;
+    const visualDiam = stain.baseRadius * 2 * stain.spreadScale * dissolveScale;
+    stain.mesh.scale.set(visualDiam, visualDiam, 1);
+    stain.mat.opacity = Math.max(0.08, 0.95 * (1 - stain.cleanProgress * 0.86));
+
+    // Surface VFX particles (foam / mist / purple fizz / smear splatter)
+    if (this.cleanParticleAcc >= 0.048) {
+      this.cleanParticleAcc = 0;
+      const pColor =
+        stain.spec.kind === 'rust' && isEffective
+          ? 0xc084fc
+          : match.outcome === 'spread'
+            ? 0x4b4438
+            : isEffective
+              ? this.activeCleaningTool === 'chlorine_spray'
+                ? 0xf7fee7
+                : toolDef.colorNum
+              : 0x94a3b8;
+
+      if (isSprayer) {
+        rig.tipAnchor.getWorldPosition(this._vecA);
+        this._vecC.subVectors(stain.pos, this._vecA).normalize();
+        this.emitCleaningMist(this._vecA, this._vecC, pColor, 4.4, 0.65);
+      }
+      this.emitCleaningMist(
+        stain.pos,
+        stain.normal,
+        pColor,
+        isEffective ? 1.05 : 0.65,
+        0.95,
+      );
+      if (isEffective && Math.random() < 0.45) {
+        this.spawnBurst(
+          stain.pos.x + stain.normal.x * 0.04,
+          stain.pos.y + stain.normal.y * 0.04,
+          stain.pos.z + stain.normal.z * 0.04,
+          stain.spec.kind === 'rust' ? 0xa855f7 : 0xfef9c3,
+          2,
+        );
+      }
+    }
+
+    // 92% Completion Snap! Instant 100% clean + White-Gold Sparkle Flash + "チン！" chime
+    if (stain.cleanProgress >= 0.92) {
+      stain.cleanProgress = 1;
+      stain.cleaned = true;
+      stain.mesh.visible = false;
+      stain.senseMesh.visible = false;
+
+      this.sound.playCleanSparkleDing();
+      this.spawnSparkleFlash(stain.pos, stain.normal, stain.baseRadius * 2.4);
+      this.spawnBurst(
+        stain.pos.x + stain.normal.x * 0.08,
+        stain.pos.y + stain.normal.y * 0.08,
+        stain.pos.z + stain.normal.z * 0.08,
+        0xfef08a,
+        12,
+      );
+      this.spawnBurst(
+        stain.pos.x + stain.normal.x * 0.08,
+        stain.pos.y + stain.normal.y * 0.08,
+        stain.pos.z + stain.normal.z * 0.08,
+        0xffffff,
+        8,
+      );
+
+      this.stainsCleanedSinceSp += 1;
+      const remainingStains = this.stains.filter((s) => !s.cleaned).length;
+      if (this.stainsCleanedSinceSp >= 3) {
+        this.stainsCleanedSinceSp -= 3;
+        const spGain = 1 + this.skills.spBonus;
+        this.skillPoints += spGain;
+        this.saveData = { ...this.saveData, skillPoints: this.skillPoints };
+        persistSave(this.saveData);
+        this.pushFeedback(
+          'correct',
+          `${stain.def.nameJa} ピカピカ！ +${spGain} SP獲得`,
+          `残り汚れ ${remainingStains}箇所`,
+        );
+      } else {
+        this.pushFeedback(
+          'correct',
+          `${stain.def.nameJa} をキレイに落とした！`,
+          remainingStains > 0
+            ? `残り汚れ ${remainingStains}箇所`
+            : 'すべての汚れを清掃完了！',
+        );
+      }
+
+      if (remainingStains === 0 && !this.stainsAllClearBonusAwarded) {
+        this.stainsAllClearBonusAwarded = true;
+        const bonusSp = 2 + this.skills.spBonus;
+        this.skillPoints += bonusSp;
+        this.saveData = { ...this.saveData, skillPoints: this.skillPoints };
+        persistSave(this.saveData);
+        this.pushFeedback(
+          'bag_full',
+          `室内の汚れをすべてピカピカにした！ +${bonusSp} SPボーナス`,
+          'Fキーで片付けモードに戻って残りの作業を確認しよう',
+        );
+      }
+
+      this.lookedStain = null;
+      this.lookedStainBlocked = false;
+      this.checkStageClear();
+      this.emitHud();
+    }
   }
 
   private updateGokijetSpray(dt: number) {
@@ -4124,6 +5022,7 @@ export class CleaningGameEngine {
         slot.mesh.position.copy(this._vecA);
         slot.mesh.visible = true;
         slot.mesh.scale.setScalar(0.5);
+        (slot.mesh.material as THREE.MeshBasicMaterial).color.setHex(0xe0f7ff);
         slot.vel.set(
           camForward.x * 6.8 + (Math.random() - 0.5) * 0.85,
           camForward.y * 6.8 + (Math.random() - 0.5) * 0.85,
@@ -4598,14 +5497,19 @@ export class CleaningGameEngine {
     const valuablesRecovered = valuablesHud.filter((v) => v.recovered).length;
     const colorTier = getColorSenseActiveTier(this.skills, this.skillTimers.colorSense.activeRem > 0);
 
-    const activeSkillsHud: ActiveSkillRuntimeHud[] = ACTIVE_SKILL_ORDER.map((sid) => {
+    const stainsTotal = this.stains.length;
+    const stainsCleaned = this.stains.filter((s) => s.cleaned).length;
+    const stainsRemaining = Math.max(0, stainsTotal - stainsCleaned);
+
+    const activeSkillsHud: ActiveSkillRuntimeHud[] = ACTIVE_SKILL_ORDER.map((sid, idx) => {
       const def = SKILL_DEFINITIONS.find((d) => d.id === sid)!;
       const lv = this.skills[sid];
       const spec = ACTIVE_SKILL_SPECS[sid][lv];
       const timer = this.skillTimers[sid];
+      const cleaningKeys = ['Z', 'X', 'C'];
       return {
         id: sid,
-        hotkey: def.hotkeyLabel ?? '',
+        hotkey: this.cleaningMode ? (cleaningKeys[idx] ?? '') : (def.hotkeyLabel ?? ''),
         nameJa: def.nameJa.replace('（発動スキル）', ''),
         level: lv,
         isActive: timer.activeRem > 0,
@@ -4639,6 +5543,42 @@ export class CleaningGameEngine {
         actionHintJa: this.lookedInteriorDoor.open
           ? '左クリックまたはEキーで閉める'
           : '左クリックまたはEキーで開ける',
+      };
+    } else if (this.lookedToolkit && !this.cleaningMode) {
+      lookTarget = {
+        kind: 'cleaning_toolkit',
+        nameJa: '清掃ツールキット（5種の洗剤・モップ・スクレーパー）',
+        actionHintJa: '左クリックまたはEキーで清掃モードに入る',
+      };
+    } else if (this.lookedCleaningDock && this.cleaningMode) {
+      lookTarget = {
+        kind: 'cleaning_dock',
+        nameJa: '清掃ツールキット定位置',
+        actionHintJa: '左クリック / E / Fキーでキットを戻して片付けモードへ',
+      };
+    } else if (this.lookedStain && !this.lookedStain.cleaned) {
+      const st = this.lookedStain;
+      const pct = Math.round(st.cleanProgress * 100);
+      const properTool = CLEANING_TOOLS[st.def.properTool];
+      lookTarget = {
+        kind: 'stain',
+        nameJa: st.def.nameJa,
+        stainKind: st.spec.kind,
+        stainProgressPct: pct,
+        stainBlocked: this.lookedStainBlocked,
+        stainResidue: st.residue,
+        stainRecommendedTool: colorTier >= 1 ? st.def.properTool : undefined,
+        actionHintJa: this.lookedStainBlocked
+          ? 'ゴミをどかしてから掃除しよう'
+          : this.cleaningMode
+            ? st.residue === 'acid'
+              ? '【酸性洗剤付着中】塩素系はまぜるな危険！左長押しで掃除'
+              : st.residue === 'chlorine'
+                ? '【塩素系付着中】酸性洗剤はまぜるな危険！左長押しで掃除'
+                : colorTier >= 1
+                  ? `適正ツール：${properTool.nameJa} · 左クリック長押しで掃除`
+                  : `${st.def.hintJa} · 左クリック長押しで掃除`
+            : '廊下の「清掃ツールキット」を取ると掃除できます',
       };
     } else if (this.lookedKeepsakeBox) {
       lookTarget = {
@@ -4750,6 +5690,12 @@ export class CleaningGameEngine {
       holdingTrash: holdingTrashHud,
       holdingGokijet: this.holdingGokijet,
       isSpraying: this.isSpraying,
+      cleaningMode: this.cleaningMode,
+      activeCleaningTool: this.activeCleaningTool,
+      isCleaningAction: this.isCleaningAction,
+      stainsTotal,
+      stainsCleaned,
+      stainsRemaining,
       totalBagsSealed: this.totalBagsSealed,
       binFillMap,
       binSealedMap,
@@ -4795,6 +5741,13 @@ export class CleaningGameEngine {
     window.removeEventListener('resize', this.handleResize);
 
     this.clearTrashBatches();
+    this.clearStains();
+    for (const sf of this.sparkleFlashes) {
+      sf.mat.dispose();
+    }
+    this.sparkleFlashes = [];
+    this.stainPlaneGeo?.dispose();
+    this.stainSenseRingGeo?.dispose();
     for (const hr of this.handColorRings) {
       (hr.material as THREE.Material).dispose();
     }

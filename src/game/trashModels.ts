@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { CATEGORY_META } from './stages';
 import type { TextureLibrary } from './textures';
-import type { TrashCategory, TrashKind, ValuableKind } from './types';
+import type { CleaningToolId, TrashCategory, TrashKind, ValuableKind } from './types';
 
 export interface SortingStationRig {
   group: THREE.Group;
@@ -21,6 +21,11 @@ export interface SortingStationRig {
 export interface GokijetRig {
   group: THREE.Group;
   nozzleTip: THREE.Object3D;
+}
+
+export interface CleaningToolRig {
+  group: THREE.Group;
+  tipAnchor: THREE.Object3D;
 }
 
 export interface CockroachRig {
@@ -57,6 +62,8 @@ export interface TrashModelFactory {
   createCockroachMesh: () => CockroachRig;
   createStuffedTrashBagMesh: (variantSeed: number, tightness?: 'loose' | 'tight') => THREE.Group;
   createValuableMesh: (kind: ValuableKind) => THREE.Group;
+  createCleaningToolkitMesh: () => THREE.Group;
+  createCleaningToolMesh: (toolId: CleaningToolId) => CleaningToolRig;
   dispose: () => void;
 }
 
@@ -1475,6 +1482,327 @@ export function createTrashModelFactory(textures: TextureLibrary): TrashModelFac
     return grp;
   }
 
+  // === Exterior Cleaning Toolkit Caddy (清掃ツールキット) ===
+  const matCaddyBody = m(new THREE.MeshStandardMaterial({ color: 0x0f766e, roughness: 0.44, metalness: 0.08 }));
+  const matCaddyDark = m(new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.62, metalness: 0.16 }));
+  const matCaddyChrome = m(new THREE.MeshStandardMaterial({ color: 0xdbe4ee, roughness: 0.22, metalness: 0.88 }));
+  const matCaddyPlaque = m(
+    new THREE.MeshStandardMaterial({ map: textures.cleaningToolkitLabel, roughness: 0.36, metalness: 0.04 }),
+  );
+  const matToolNeutral = m(new THREE.MeshStandardMaterial({ color: 0x22c55e, roughness: 0.42, metalness: 0.06 }));
+  const matToolSponge = m(new THREE.MeshStandardMaterial({ color: 0xfde047, roughness: 0.92, metalness: 0.0 }));
+  const matToolAlkaline = m(new THREE.MeshStandardMaterial({ color: 0xf59e0b, roughness: 0.36, metalness: 0.06 }));
+  const matToolCloth = m(new THREE.MeshStandardMaterial({ color: 0xfef08a, roughness: 0.9, metalness: 0.0 }));
+  const matToolAcid = m(new THREE.MeshStandardMaterial({ color: 0x0ea5e9, roughness: 0.34, metalness: 0.08 }));
+  const matToolBrushBristle = m(new THREE.MeshStandardMaterial({ color: 0xe0f2fe, roughness: 0.86, metalness: 0.0 }));
+  const matToolChlorineBody = m(new THREE.MeshStandardMaterial({ color: 0xf8fafc, roughness: 0.32, metalness: 0.04 }));
+  const matToolChlorineAccent = m(new THREE.MeshStandardMaterial({ color: 0x84cc16, roughness: 0.38, metalness: 0.05 }));
+  const matToolDangerYellow = m(new THREE.MeshStandardMaterial({ color: 0xeab308, roughness: 0.42, metalness: 0.08 }));
+  const matToolRustBody = m(new THREE.MeshStandardMaterial({ color: 0x9333ea, roughness: 0.34, metalness: 0.12 }));
+  const matToolSteelBlade = m(new THREE.MeshStandardMaterial({ color: 0xe2e8f0, roughness: 0.18, metalness: 0.94 }));
+  const matToolRubberGrip = m(new THREE.MeshStandardMaterial({ color: 0x18181b, roughness: 0.72, metalness: 0.06 }));
+  const matToolTriggerWhite = m(new THREE.MeshStandardMaterial({ color: 0xf1f5f9, roughness: 0.42, metalness: 0.04 }));
+
+  function createCleaningToolkitMesh(): THREE.Group {
+    const caddy = new THREE.Group();
+
+    // 4 rubber caster wheels at corners
+    const wheelGeo = g(new THREE.CylinderGeometry(0.028, 0.028, 0.02, 12));
+    for (const [wx, wz] of [
+      [-0.22, -0.14],
+      [0.22, -0.14],
+      [-0.22, 0.14],
+      [0.22, 0.14],
+    ] as const) {
+      const wheel = new THREE.Mesh(wheelGeo, matToolRubberGrip);
+      wheel.rotation.z = Math.PI / 2;
+      wheel.position.set(wx, 0.028, wz);
+      caddy.add(wheel);
+    }
+
+    // Main molded rolling tray base + rimmed walls
+    const base = new THREE.Mesh(g(new THREE.BoxGeometry(0.56, 0.045, 0.38)), matCaddyDark);
+    base.position.y = 0.072;
+    caddy.add(base);
+
+    const wallFront = new THREE.Mesh(g(new THREE.BoxGeometry(0.56, 0.22, 0.028)), matCaddyBody);
+    wallFront.position.set(0, 0.195, 0.176);
+    caddy.add(wallFront);
+    const wallBack = new THREE.Mesh(g(new THREE.BoxGeometry(0.56, 0.22, 0.028)), matCaddyBody);
+    wallBack.position.set(0, 0.195, -0.176);
+    caddy.add(wallBack);
+    const wallL = new THREE.Mesh(g(new THREE.BoxGeometry(0.028, 0.22, 0.38)), matCaddyBody);
+    wallL.position.set(-0.266, 0.195, 0);
+    caddy.add(wallL);
+    const wallR = new THREE.Mesh(g(new THREE.BoxGeometry(0.028, 0.22, 0.38)), matCaddyBody);
+    wallR.position.set(0.266, 0.195, 0);
+    caddy.add(wallR);
+
+    // Center divider & tall chrome carry handle arch
+    const divider = new THREE.Mesh(g(new THREE.BoxGeometry(0.52, 0.17, 0.024)), matCaddyDark);
+    divider.position.set(0, 0.18, 0);
+    caddy.add(divider);
+
+    const postGeo = g(new THREE.CylinderGeometry(0.012, 0.012, 0.34, 10));
+    const postL = new THREE.Mesh(postGeo, matCaddyChrome);
+    postL.position.set(-0.24, 0.36, 0);
+    caddy.add(postL);
+    const postR = new THREE.Mesh(postGeo, matCaddyChrome);
+    postR.position.set(0.24, 0.36, 0);
+    caddy.add(postR);
+
+    const handleBar = new THREE.Mesh(g(new THREE.CylinderGeometry(0.015, 0.015, 0.5, 12)), matCaddyChrome);
+    handleBar.rotation.z = Math.PI / 2;
+    handleBar.position.set(0, 0.53, 0);
+    caddy.add(handleBar);
+
+    const handleGrip = new THREE.Mesh(g(new THREE.CylinderGeometry(0.02, 0.02, 0.18, 12)), matToolRubberGrip);
+    handleGrip.rotation.z = Math.PI / 2;
+    handleGrip.position.set(0, 0.53, 0);
+    caddy.add(handleGrip);
+
+    // Front readable sign plaque ("清掃ツールキット")
+    const plaque = new THREE.Mesh(g(new THREE.PlaneGeometry(0.46, 0.17)), matCaddyPlaque);
+    plaque.position.set(0, 0.195, 0.192);
+    caddy.add(plaque);
+
+    // 4 Color-coded chemical bottles standing neatly inside caddy
+    const bottleGeo = g(new THREE.CylinderGeometry(0.036, 0.04, 0.2, 12));
+    const neckGeo = g(new THREE.CylinderGeometry(0.014, 0.02, 0.045, 10));
+    const headGeo = g(new THREE.BoxGeometry(0.032, 0.032, 0.068));
+    const bottleSpecs: Array<[number, number, THREE.Material, THREE.Material]> = [
+      [-0.17, 0.08, matToolAlkaline, matToolTriggerWhite],
+      [-0.06, 0.08, matToolAcid, matToolTriggerWhite],
+      [0.05, 0.08, matToolChlorineBody, matToolChlorineAccent],
+      [0.16, 0.08, matToolRustBody, matToolTriggerWhite],
+    ];
+    for (const [bx, bz, bMat, hMat] of bottleSpecs) {
+      const b = new THREE.Mesh(bottleGeo, bMat);
+      b.position.set(bx, 0.195, bz);
+      caddy.add(b);
+      const nk = new THREE.Mesh(neckGeo, hMat);
+      nk.position.set(bx, 0.315, bz);
+      caddy.add(nk);
+      const hd = new THREE.Mesh(headGeo, hMat);
+      hd.position.set(bx, 0.345, bz + 0.012);
+      caddy.add(hd);
+    }
+
+    // Upright neutral mop pole + green/yellow sponge head in back-left slot
+    const mopPole = new THREE.Mesh(g(new THREE.CylinderGeometry(0.011, 0.011, 0.88, 10)), matCaddyChrome);
+    mopPole.position.set(-0.16, 0.54, -0.085);
+    mopPole.rotation.z = 0.08;
+    caddy.add(mopPole);
+    const mopHead = new THREE.Mesh(g(new THREE.BoxGeometry(0.18, 0.04, 0.085)), matToolNeutral);
+    mopHead.position.set(-0.2, 0.96, -0.085);
+    mopHead.rotation.z = 0.08;
+    caddy.add(mopHead);
+    const mopPad = new THREE.Mesh(g(new THREE.BoxGeometry(0.184, 0.028, 0.088)), matToolSponge);
+    mopPad.position.set(-0.203, 0.992, -0.085);
+    mopPad.rotation.z = 0.08;
+    caddy.add(mopPad);
+
+    // Folded microfiber cloth draped over right rim
+    const cloth = new THREE.Mesh(g(new THREE.BoxGeometry(0.05, 0.16, 0.16)), matToolCloth);
+    cloth.position.set(0.285, 0.25, -0.04);
+    cloth.rotation.z = -0.1;
+    caddy.add(cloth);
+
+    // Steel scraper handle sticking up in back-right slot
+    const scHandle = new THREE.Mesh(g(new THREE.BoxGeometry(0.032, 0.13, 0.02)), matToolRubberGrip);
+    scHandle.position.set(0.14, 0.29, -0.09);
+    scHandle.rotation.z = -0.14;
+    caddy.add(scHandle);
+    const scBlade = new THREE.Mesh(g(new THREE.BoxGeometry(0.078, 0.075, 0.005)), matToolSteelBlade);
+    scBlade.position.set(0.155, 0.38, -0.09);
+    scBlade.rotation.z = -0.14;
+    caddy.add(scBlade);
+
+    // Forgiving invisible hit proxy for easy raycast interaction
+    const hitProxy = new THREE.Mesh(
+      g(new THREE.BoxGeometry(0.72, 1.02, 0.54)),
+      m(new THREE.MeshBasicMaterial({ visible: false })),
+    );
+    hitProxy.position.set(0, 0.5, 0);
+    hitProxy.userData.isCleaningToolkit = true;
+    caddy.add(hitProxy);
+
+    enableShadows(caddy);
+    caddy.traverse((obj) => {
+      obj.userData.isCleaningToolkit = true;
+    });
+    return caddy;
+  }
+
+  // === 5 First-Person Handheld Cleaning Tools ===
+  function createCleaningToolMesh(toolId: CleaningToolId): CleaningToolRig {
+    const group = new THREE.Group();
+    const tipAnchor = new THREE.Object3D();
+
+    if (toolId === 'neutral_mop') {
+      // Anodized handle pole pointing forward-down + green swivel head + dual sponge pad
+      const pole = new THREE.Mesh(g(new THREE.CylinderGeometry(0.011, 0.012, 0.56, 10)), matCaddyChrome);
+      pole.rotation.x = Math.PI / 2 - 0.22;
+      pole.position.set(0, 0.04, -0.12);
+      group.add(pole);
+
+      const grip = new THREE.Mesh(g(new THREE.CylinderGeometry(0.016, 0.016, 0.14, 10)), matToolNeutral);
+      grip.rotation.x = Math.PI / 2 - 0.22;
+      grip.position.set(0, -0.01, 0.11);
+      group.add(grip);
+
+      const joint = new THREE.Mesh(g(new THREE.BoxGeometry(0.04, 0.036, 0.045)), matCaddyDark);
+      joint.position.set(0, 0.1, -0.37);
+      group.add(joint);
+
+      const plate = new THREE.Mesh(g(new THREE.BoxGeometry(0.22, 0.028, 0.095)), matToolNeutral);
+      plate.position.set(0, 0.088, -0.4);
+      plate.rotation.x = 0.22;
+      group.add(plate);
+
+      const sponge = new THREE.Mesh(g(new THREE.BoxGeometry(0.232, 0.032, 0.104)), matToolSponge);
+      sponge.position.set(0, 0.064, -0.408);
+      sponge.rotation.x = 0.22;
+      group.add(sponge);
+
+      tipAnchor.position.set(0, 0.06, -0.45);
+      group.add(tipAnchor);
+    } else if (toolId === 'alkaline_spray') {
+      // Amber alkaline trigger spray bottle + folded yellow microfiber cloth
+      const body = new THREE.Mesh(g(new THREE.CylinderGeometry(0.036, 0.044, 0.175, 16)), matToolAlkaline);
+      body.position.set(0, 0.06, 0);
+      group.add(body);
+
+      const shoulder = new THREE.Mesh(g(new THREE.CylinderGeometry(0.016, 0.036, 0.045, 14)), matToolAlkaline);
+      shoulder.position.set(0, 0.17, 0);
+      group.add(shoulder);
+
+      const collar = new THREE.Mesh(g(new THREE.CylinderGeometry(0.018, 0.018, 0.025, 12)), matToolTriggerWhite);
+      collar.position.set(0, 0.205, 0);
+      group.add(collar);
+
+      const head = new THREE.Mesh(g(new THREE.BoxGeometry(0.034, 0.038, 0.1)), matToolTriggerWhite);
+      head.position.set(0, 0.23, -0.024);
+      group.add(head);
+
+      const nozzleTipMesh = new THREE.Mesh(g(new THREE.BoxGeometry(0.018, 0.018, 0.02)), matToolAlkaline);
+      nozzleTipMesh.position.set(0, 0.232, -0.08);
+      group.add(nozzleTipMesh);
+
+      const trigger = new THREE.Mesh(g(new THREE.BoxGeometry(0.014, 0.052, 0.016)), matToolDangerYellow);
+      trigger.position.set(0, 0.194, -0.048);
+      trigger.rotation.x = 0.35;
+      group.add(trigger);
+
+      // Folded microfiber cloth held in left foreground side
+      const cloth = new THREE.Mesh(g(new THREE.BoxGeometry(0.11, 0.032, 0.12)), matToolCloth);
+      cloth.position.set(-0.14, 0.06, -0.06);
+      cloth.rotation.set(0.32, 0.25, -0.18);
+      group.add(cloth);
+
+      tipAnchor.position.set(0, 0.232, -0.11);
+      group.add(tipAnchor);
+    } else if (toolId === 'acid_brush') {
+      // Sky-blue angled-neck acid bottle + ergonomic cyan scrub brush
+      const brushGrip = new THREE.Mesh(g(new THREE.BoxGeometry(0.042, 0.034, 0.18)), matToolAcid);
+      brushGrip.position.set(0.015, 0.06, -0.03);
+      brushGrip.rotation.x = 0.18;
+      group.add(brushGrip);
+
+      const brushHead = new THREE.Mesh(g(new THREE.BoxGeometry(0.072, 0.026, 0.11)), matToolAcid);
+      brushHead.position.set(0.015, 0.092, -0.14);
+      brushHead.rotation.x = 0.24;
+      group.add(brushHead);
+
+      const bristles = new THREE.Mesh(g(new THREE.BoxGeometry(0.068, 0.032, 0.104)), matToolBrushBristle);
+      bristles.position.set(0.015, 0.066, -0.148);
+      bristles.rotation.x = 0.24;
+      group.add(bristles);
+
+      // Companion compact acid squeeze bottle on the left
+      const bottle = new THREE.Mesh(g(new THREE.CylinderGeometry(0.028, 0.034, 0.145, 14)), matToolAcid);
+      bottle.position.set(-0.115, 0.06, -0.02);
+      bottle.rotation.z = -0.22;
+      group.add(bottle);
+
+      const spout = new THREE.Mesh(g(new THREE.CylinderGeometry(0.008, 0.018, 0.055, 10)), matToolTriggerWhite);
+      spout.position.set(-0.095, 0.152, -0.04);
+      spout.rotation.set(-0.55, 0, -0.22);
+      group.add(spout);
+
+      tipAnchor.position.set(0.01, 0.08, -0.21);
+      group.add(tipAnchor);
+    } else if (toolId === 'chlorine_spray') {
+      // White & lime-green bleach foam trigger bottle with unmistakable hazard yellow band
+      const body = new THREE.Mesh(g(new THREE.BoxGeometry(0.072, 0.18, 0.054)), matToolChlorineBody);
+      body.position.set(0, 0.065, 0);
+      group.add(body);
+
+      const labelBand = new THREE.Mesh(g(new THREE.BoxGeometry(0.075, 0.055, 0.057)), matToolChlorineAccent);
+      labelBand.position.set(0, 0.075, 0);
+      group.add(labelBand);
+
+      const dangerBand = new THREE.Mesh(g(new THREE.BoxGeometry(0.076, 0.02, 0.058)), matToolDangerYellow);
+      dangerBand.position.set(0, 0.125, 0);
+      group.add(dangerBand);
+
+      const collar = new THREE.Mesh(g(new THREE.CylinderGeometry(0.019, 0.021, 0.03, 12)), matToolChlorineAccent);
+      collar.position.set(0, 0.172, 0);
+      group.add(collar);
+
+      const head = new THREE.Mesh(g(new THREE.BoxGeometry(0.038, 0.042, 0.105)), matToolChlorineAccent);
+      head.position.set(0, 0.205, -0.026);
+      group.add(head);
+
+      // Wide foaming shutter muzzle
+      const foamNozzle = new THREE.Mesh(g(new THREE.BoxGeometry(0.026, 0.026, 0.022)), matToolTriggerWhite);
+      foamNozzle.position.set(0, 0.207, -0.086);
+      group.add(foamNozzle);
+
+      const trigger = new THREE.Mesh(g(new THREE.BoxGeometry(0.014, 0.054, 0.018)), matToolTriggerWhite);
+      trigger.position.set(0, 0.168, -0.052);
+      trigger.rotation.x = 0.35;
+      group.add(trigger);
+
+      tipAnchor.position.set(0, 0.207, -0.115);
+      group.add(tipAnchor);
+    } else {
+      // rust_scraper: Steel putty scraper blade + purple rust-reaction chemical bottle
+      const handle = new THREE.Mesh(g(new THREE.BoxGeometry(0.036, 0.028, 0.15)), matToolRubberGrip);
+      handle.position.set(0.02, 0.06, 0.02);
+      handle.rotation.x = 0.25;
+      group.add(handle);
+
+      const bolster = new THREE.Mesh(g(new THREE.BoxGeometry(0.042, 0.024, 0.03)), matToolRustBody);
+      bolster.position.set(0.02, 0.082, -0.065);
+      bolster.rotation.x = 0.25;
+      group.add(bolster);
+
+      // Wide metallic bevelled scraper blade
+      const blade = new THREE.Mesh(g(new THREE.BoxGeometry(0.095, 0.006, 0.115)), matToolSteelBlade);
+      blade.position.set(0.02, 0.102, -0.135);
+      blade.rotation.x = 0.28;
+      group.add(blade);
+
+      // Companion purple rust-remover bottle on left
+      const bottle = new THREE.Mesh(g(new THREE.CylinderGeometry(0.026, 0.032, 0.14, 14)), matToolRustBody);
+      bottle.position.set(-0.11, 0.055, -0.02);
+      bottle.rotation.z = -0.2;
+      group.add(bottle);
+
+      const noz = new THREE.Mesh(g(new THREE.BoxGeometry(0.026, 0.028, 0.065)), matToolTriggerWhite);
+      noz.position.set(-0.095, 0.145, -0.045);
+      noz.rotation.z = -0.2;
+      group.add(noz);
+
+      tipAnchor.position.set(0.02, 0.115, -0.195);
+      group.add(tipAnchor);
+    }
+
+    enableShadows(group);
+    return { group, tipAnchor };
+  }
+
   return {
     createTrashMesh,
     getTrashPrototype,
@@ -1488,6 +1816,8 @@ export function createTrashModelFactory(textures: TextureLibrary): TrashModelFac
     createCockroachMesh,
     createStuffedTrashBagMesh,
     createValuableMesh,
+    createCleaningToolkitMesh,
+    createCleaningToolMesh,
     dispose: () => {
       disposableGeos.forEach((geo) => geo.dispose());
       disposableMats.forEach((mat) => mat.dispose());

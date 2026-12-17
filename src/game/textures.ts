@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { CATEGORY_META } from './stages';
-import type { TrashCategory, ValuableDefinition } from './types';
+import type { StainKind, TrashCategory, ValuableDefinition } from './types';
 
 function makeCanvas(w: number, h: number): [HTMLCanvasElement, CanvasRenderingContext2D] {
   const canvas = document.createElement('canvas');
@@ -60,6 +60,9 @@ export interface TextureLibrary {
   fusumaPaper: THREE.CanvasTexture;
   keepsakeBoxLabel: THREE.CanvasTexture;
   stuffedBagSkin: THREE.CanvasTexture;
+  cleaningToolkitLabel: THREE.CanvasTexture;
+  sparkleBurst: THREE.CanvasTexture;
+  stainTextures: Record<StainKind, THREE.CanvasTexture>;
   bagTextures: Record<TrashCategory, THREE.CanvasTexture>;
   dispose: () => void;
 }
@@ -954,6 +957,280 @@ export function createTextureLibrary(maxAnisotropy: number): TextureLibrary {
     return reg(finalizeColorTexture(c, aniso));
   })();
 
+  // === Cleaning Toolkit Label Plaque (室内清掃ツールキット) ===
+  const cleaningToolkitLabel = (() => {
+    const [c, ctx] = makeCanvas(512, 256);
+    ctx.fillStyle = '#0f172a';
+    ctx.fillRect(0, 0, 512, 256);
+    ctx.fillStyle = '#0284c7';
+    ctx.fillRect(0, 0, 512, 66);
+    ctx.strokeStyle = '#38bdf8';
+    ctx.lineWidth = 10;
+    ctx.strokeRect(5, 5, 502, 246);
+
+    ctx.fillStyle = '#ffffff';
+    ctx.font = '900 32px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('プロ仕様 5種洗剤セット', 256, 45);
+
+    ctx.fillStyle = '#f8fafc';
+    ctx.font = '900 50px sans-serif';
+    ctx.fillText('清掃ツールキット', 256, 146);
+
+    // 5 color-coded chemical squares
+    const cols = ['#22C55E', '#F59E0B', '#0EA5E9', '#A3E635', '#A855F7'];
+    cols.forEach((hex, idx) => {
+      ctx.fillStyle = hex;
+      ctx.fillRect(104 + idx * 66, 178, 42, 42);
+      ctx.fillStyle = '#0f172a';
+      ctx.font = '900 24px sans-serif';
+      ctx.fillText(String(idx + 1), 125 + idx * 66, 208);
+    });
+    ctx.textAlign = 'left';
+    return reg(finalizeColorTexture(c, aniso));
+  })();
+
+  // === Clean Completion Sparkle Flash Texture ===
+  const sparkleBurst = (() => {
+    const [c, ctx] = makeCanvas(256, 256);
+    ctx.clearRect(0, 0, 256, 256);
+    const halo = ctx.createRadialGradient(128, 128, 6, 128, 128, 122);
+    halo.addColorStop(0, 'rgba(255, 255, 255, 1)');
+    halo.addColorStop(0.28, 'rgba(254, 249, 195, 0.92)');
+    halo.addColorStop(0.62, 'rgba(125, 211, 252, 0.42)');
+    halo.addColorStop(1, 'rgba(255, 255, 255, 0)');
+    ctx.fillStyle = halo;
+    ctx.fillRect(0, 0, 256, 256);
+
+    // Crisp 4-point star flare
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.96)';
+    for (const rot of [0, Math.PI / 4]) {
+      ctx.save();
+      ctx.translate(128, 128);
+      ctx.rotate(rot);
+      const len = rot === 0 ? 116 : 64;
+      const wid = rot === 0 ? 15 : 8;
+      ctx.beginPath();
+      ctx.moveTo(0, -len);
+      ctx.quadraticCurveTo(wid, -wid, len, 0);
+      ctx.quadraticCurveTo(wid, wid, 0, len);
+      ctx.quadraticCurveTo(-wid, wid, -len, 0);
+      ctx.quadraticCurveTo(-wid, -wid, 0, -len);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+    }
+    return reg(finalizeColorTexture(c, aniso));
+  })();
+
+  // === 8 Visually Distinct Procedural Stain Textures (Real Cleaning Chemistry!) ===
+  const makeStainTexture = (kind: StainKind): THREE.CanvasTexture => {
+    const [c, ctx] = makeCanvas(256, 256);
+    ctx.clearRect(0, 0, 256, 256);
+
+    if (kind === 'dust_spill') {
+      // Dusty gray-brown lint cloud + dried brown coffee/beverage ring
+      const base = ctx.createRadialGradient(128, 128, 14, 128, 128, 114);
+      base.addColorStop(0, 'rgba(92, 76, 56, 0.78)');
+      base.addColorStop(0.55, 'rgba(116, 102, 82, 0.56)');
+      base.addColorStop(1, 'rgba(116, 102, 82, 0)');
+      ctx.fillStyle = base;
+      ctx.fillRect(0, 0, 256, 256);
+
+      // Dried drink spill ring
+      ctx.strokeStyle = 'rgba(66, 42, 18, 0.72)';
+      ctx.lineWidth = 8;
+      ctx.beginPath();
+      ctx.ellipse(134, 124, 58, 48, 0.25, 0, Math.PI * 2);
+      ctx.stroke();
+
+      // Dust bunnies & lint specks
+      for (let i = 0; i < 140; i++) {
+        const a = (i * 2.3999) % (Math.PI * 2);
+        const r = 10 + ((i * 29) % 92);
+        ctx.fillStyle = i % 3 === 0 ? 'rgba(182, 174, 160, 0.65)' : 'rgba(62, 52, 40, 0.55)';
+        ctx.beginPath();
+        ctx.arc(128 + Math.cos(a) * r, 128 + Math.sin(a) * r, 2 + (i % 4), 0, Math.PI * 2);
+        ctx.fill();
+      }
+    } else if (kind === 'pink_mold') {
+      // Slimy glistening pink/salmon yeast biofilm (赤カビ)
+      const blobs: Array<[number, number, number, number]> = [
+        [128, 128, 86, 0.82],
+        [82, 108, 52, 0.74],
+        [174, 142, 56, 0.76],
+        [114, 172, 44, 0.68],
+        [156, 86, 42, 0.66],
+      ];
+      for (const [bx, by, br, op] of blobs) {
+        const g = ctx.createRadialGradient(bx, by, br * 0.12, bx, by, br);
+        g.addColorStop(0, `rgba(232, 93, 134, ${op})`);
+        g.addColorStop(0.6, `rgba(244, 138, 168, ${op * 0.65})`);
+        g.addColorStop(1, 'rgba(244, 138, 168, 0)');
+        ctx.fillStyle = g;
+        ctx.fillRect(0, 0, 256, 256);
+      }
+      // Wet slime edge highlights
+      for (let i = 0; i < 65; i++) {
+        const a = (i * 2.399) % (Math.PI * 2);
+        const r = 16 + ((i * 23) % 78);
+        ctx.fillStyle = i % 2 === 0 ? 'rgba(255, 224, 234, 0.52)' : 'rgba(190, 42, 86, 0.58)';
+        ctx.beginPath();
+        ctx.ellipse(128 + Math.cos(a) * r, 128 + Math.sin(a) * r, 5, 3, a, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    } else if (kind === 'oil_grease') {
+      // Sticky amber-brown oxidized cooking grease splatters (油汚れ)
+      const core = ctx.createRadialGradient(128, 128, 12, 128, 128, 106);
+      core.addColorStop(0, 'rgba(116, 62, 12, 0.92)');
+      core.addColorStop(0.52, 'rgba(154, 88, 18, 0.74)');
+      core.addColorStop(0.84, 'rgba(180, 114, 26, 0.34)');
+      core.addColorStop(1, 'rgba(180, 114, 26, 0)');
+      ctx.fillStyle = core;
+      ctx.fillRect(0, 0, 256, 256);
+      // Thick amber grease droplets & glossy specular streaks
+      for (let i = 0; i < 42; i++) {
+        const a = (i * 1.97) % (Math.PI * 2);
+        const r = 24 + ((i * 31) % 82);
+        const dx = 128 + Math.cos(a) * r;
+        const dy = 128 + Math.sin(a) * r;
+        const rad = 5 + (i % 10);
+        ctx.fillStyle = 'rgba(132, 68, 10, 0.78)';
+        ctx.beginPath();
+        ctx.arc(dx, dy, rad, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = 'rgba(253, 224, 150, 0.48)';
+        ctx.beginPath();
+        ctx.arc(dx - rad * 0.28, dy - rad * 0.28, rad * 0.3, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    } else if (kind === 'nicotine_tar') {
+      // Yellow-ochre smoky tobacco tar clouds & vertical sticky drips (ヤニ・皮脂)
+      const cloud = ctx.createRadialGradient(128, 116, 14, 128, 128, 116);
+      cloud.addColorStop(0, 'rgba(161, 104, 22, 0.88)');
+      cloud.addColorStop(0.55, 'rgba(196, 142, 42, 0.62)');
+      cloud.addColorStop(1, 'rgba(196, 142, 42, 0)');
+      ctx.fillStyle = cloud;
+      ctx.fillRect(0, 0, 256, 256);
+      // Characteristic downward tar streaks
+      const drips: Array<[number, number, number, number]> = [
+        [72, 64, 12, 136],
+        [104, 48, 16, 164],
+        [142, 54, 14, 152],
+        [176, 76, 11, 124],
+      ];
+      for (const [x, y, w, h] of drips) {
+        const dg = ctx.createLinearGradient(0, y, 0, y + h);
+        dg.addColorStop(0, 'rgba(128, 76, 12, 0.72)');
+        dg.addColorStop(0.75, 'rgba(154, 98, 22, 0.45)');
+        dg.addColorStop(1, 'rgba(154, 98, 22, 0)');
+        ctx.fillStyle = dg;
+        ctx.fillRect(x, y, w, h);
+      }
+    } else if (kind === 'water_scale') {
+      // Frosted chalky white calcium scale rings & soap scum crust (水垢・石鹸カス)
+      const haze = ctx.createRadialGradient(128, 128, 10, 128, 128, 112);
+      haze.addColorStop(0, 'rgba(232, 240, 246, 0.86)');
+      haze.addColorStop(0.6, 'rgba(210, 224, 234, 0.56)');
+      haze.addColorStop(1, 'rgba(210, 224, 234, 0)');
+      ctx.fillStyle = haze;
+      ctx.fillRect(0, 0, 256, 256);
+      // Mineral scale fish-scale rings (ウロコ汚れ)
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.88)';
+      ctx.lineWidth = 3.5;
+      for (let i = 0; i < 28; i++) {
+        const a = (i * 2.399) % (Math.PI * 2);
+        const r = 12 + ((i * 19) % 78);
+        const cx = 128 + Math.cos(a) * r;
+        const cy = 128 + Math.sin(a) * r;
+        ctx.beginPath();
+        ctx.arc(cx, cy, 8 + (i % 9), 0, Math.PI * 2);
+        ctx.stroke();
+      }
+    } else if (kind === 'urine_stone') {
+      // Crusty ochre-yellow calcified toilet scale (尿石汚れ)
+      const base = ctx.createRadialGradient(128, 128, 14, 128, 128, 108);
+      base.addColorStop(0, 'rgba(186, 134, 14, 0.92)');
+      base.addColorStop(0.5, 'rgba(214, 168, 34, 0.72)');
+      base.addColorStop(0.85, 'rgba(226, 192, 68, 0.34)');
+      base.addColorStop(1, 'rgba(226, 192, 68, 0)');
+      ctx.fillStyle = base;
+      ctx.fillRect(0, 0, 256, 256);
+      // Hard calcified ridge crust speckles
+      for (let i = 0; i < 120; i++) {
+        const a = (i * 2.399) % (Math.PI * 2);
+        const r = 10 + ((i * 27) % 86);
+        ctx.fillStyle = i % 2 === 0 ? 'rgba(146, 94, 8, 0.76)' : 'rgba(246, 224, 118, 0.65)';
+        ctx.fillRect(128 + Math.cos(a) * r, 128 + Math.sin(a) * r, 4 + (i % 4), 3 + (i % 3));
+      }
+    } else if (kind === 'black_mold') {
+      // Deep root-spreading black mold colonies & spore dots (黒カビ)
+      const colonies: Array<[number, number, number]> = [
+        [128, 128, 76],
+        [82, 144, 52],
+        [168, 108, 54],
+        [114, 82, 44],
+        [158, 168, 46],
+      ];
+      for (const [mx, my, mr] of colonies) {
+        const mg = ctx.createRadialGradient(mx, my, mr * 0.08, mx, my, mr);
+        mg.addColorStop(0, 'rgba(12, 15, 11, 0.96)');
+        mg.addColorStop(0.5, 'rgba(24, 30, 20, 0.78)');
+        mg.addColorStop(1, 'rgba(30, 36, 24, 0)');
+        ctx.fillStyle = mg;
+        ctx.fillRect(0, 0, 256, 256);
+      }
+      // Spreading fuzzy spore speckles around edges
+      for (let i = 0; i < 180; i++) {
+        const a = (i * 2.399) % (Math.PI * 2);
+        const r = 12 + ((i * 37) % 102);
+        ctx.fillStyle = i % 4 === 0 ? 'rgba(42, 54, 34, 0.72)' : 'rgba(10, 12, 10, 0.88)';
+        ctx.beginPath();
+        ctx.arc(128 + Math.cos(a) * r, 128 + Math.sin(a) * r, 1.5 + (i % 4), 0, Math.PI * 2);
+        ctx.fill();
+      }
+    } else {
+      // 'rust': flaky reddish-orange iron oxide + transfer rings (赤サビ・もらいサビ)
+      const rCore = ctx.createRadialGradient(128, 128, 14, 128, 128, 108);
+      rCore.addColorStop(0, 'rgba(154, 48, 14, 0.9)');
+      rCore.addColorStop(0.55, 'rgba(196, 76, 24, 0.72)');
+      rCore.addColorStop(1, 'rgba(196, 76, 24, 0)');
+      ctx.fillStyle = rCore;
+      ctx.fillRect(0, 0, 256, 256);
+      // Iconic metal can bottom transfer rust rings (もらいサビ)
+      ctx.strokeStyle = 'rgba(138, 38, 10, 0.88)';
+      ctx.lineWidth = 10;
+      ctx.beginPath();
+      ctx.arc(112, 126, 48, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.strokeStyle = 'rgba(182, 62, 16, 0.78)';
+      ctx.lineWidth = 7;
+      ctx.beginPath();
+      ctx.arc(158, 138, 36, 0, Math.PI * 2);
+      ctx.stroke();
+      // Flaky corroded orange/brown specks
+      for (let i = 0; i < 130; i++) {
+        const a = (i * 2.399) % (Math.PI * 2);
+        const r = 10 + ((i * 33) % 88);
+        ctx.fillStyle = i % 2 === 0 ? 'rgba(218, 92, 26, 0.76)' : 'rgba(108, 32, 10, 0.82)';
+        ctx.fillRect(128 + Math.cos(a) * r, 128 + Math.sin(a) * r, 4 + (i % 4), 3 + (i % 3));
+      }
+    }
+
+    return reg(finalizeColorTexture(c, aniso));
+  };
+
+  const stainTextures: Record<StainKind, THREE.CanvasTexture> = {
+    dust_spill: makeStainTexture('dust_spill'),
+    pink_mold: makeStainTexture('pink_mold'),
+    oil_grease: makeStainTexture('oil_grease'),
+    nicotine_tar: makeStainTexture('nicotine_tar'),
+    water_scale: makeStainTexture('water_scale'),
+    urine_stone: makeStainTexture('urine_stone'),
+    black_mold: makeStainTexture('black_mold'),
+    rust: makeStainTexture('rust'),
+  };
+
   return {
     woodFloor,
     genkanTile,
@@ -986,6 +1263,9 @@ export function createTextureLibrary(maxAnisotropy: number): TextureLibrary {
     fusumaPaper,
     keepsakeBoxLabel,
     stuffedBagSkin,
+    cleaningToolkitLabel,
+    sparkleBurst,
+    stainTextures,
     bagTextures,
     dispose: () => {
       allTextures.forEach((t) => t.dispose());

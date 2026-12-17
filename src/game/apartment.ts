@@ -71,6 +71,9 @@ export interface ApartmentScene {
   keepsakeBoxPos: THREE.Vector3;
   keepsakeBoxProxies: THREE.Object3D[];
   keepsakeBoxSlotRoot: THREE.Group;
+  cleaningDockPos: THREE.Vector3;
+  cleaningDockProxies: THREE.Object3D[];
+  setCleaningDockHighlight: (active: boolean) => void;
   setDoorOpenProgress: (t: number) => void;
   setDoorNoticeTexture: (tex: THREE.Texture) => void;
   setWeatherVisuals: (weather: WeatherMode) => void;
@@ -960,6 +963,42 @@ export function createApartmentDiorama(
   toolCrate.receiveShadow = true;
   group.add(toolCrate);
 
+  // === Outdoor Cleaning Toolkit Dock Pad beside Gokijet Crate ===
+  const cleaningDockPos = new THREE.Vector3(-1.68, 0, 3.28);
+  const cleaningDockProxies: THREE.Object3D[] = [];
+  const dockMat = trackMat(
+    new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.82, metalness: 0.08 }),
+  );
+  const dockFrameMat = trackMat(
+    new THREE.MeshBasicMaterial({
+      color: 0x14b8a6,
+      transparent: true,
+      opacity: 0.28,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    }),
+  );
+  const dockBase = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.64, 0.018, 0.46)), dockMat);
+  dockBase.position.set(cleaningDockPos.x, 0.009, cleaningDockPos.z);
+  dockBase.receiveShadow = true;
+  group.add(dockBase);
+
+  const dockFrame = new THREE.Mesh(trackGeo(new THREE.RingGeometry(0.32, 0.38, 4)), dockFrameMat);
+  dockFrame.rotation.x = -Math.PI / 2;
+  dockFrame.rotation.z = Math.PI / 4;
+  dockFrame.scale.set(1.22, 0.92, 1);
+  dockFrame.position.set(cleaningDockPos.x, 0.022, cleaningDockPos.z);
+  group.add(dockFrame);
+
+  const dockHitProxy = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(0.76, 0.85, 0.56)),
+    trackMat(new THREE.MeshBasicMaterial({ visible: false })),
+  );
+  dockHitProxy.position.set(cleaningDockPos.x, 0.42, cleaningDockPos.z);
+  dockHitProxy.userData.isCleaningDock = true;
+  group.add(dockHitProxy);
+  cleaningDockProxies.push(dockHitProxy);
+
   // === Outdoor Keepsake Retrieval Box (拾い物回収BOX) on the RIGHT side of the entrance door ===
   const keepsakeBoxPos = new THREE.Vector3(1.72, 0.2, 3.28);
   const keepsakeBoxProxies: THREE.Object3D[] = [];
@@ -1312,92 +1351,7 @@ export function createApartmentDiorama(
     blocksPlayer: true,
   });
 
-  // === 8. DYNAMIC FLOOR GRIME DECALS ===
-  const grimeSpots: Array<[number, number, number]> = [
-    [-0.95, -1.65, 1.15],
-    [0.12, -1.75, 1.2],
-    [-0.98, -0.45, 1.25],
-    [0.95, 0.35, 1.15],
-    [-0.65, 0.85, 1.3],
-    [0.45, 1.15, 1.25],
-    [1.15, 1.65, 1.05],
-    [-1.15, 0.15, 1.0],
-    [0.75, -0.65, 1.05],
-    [-0.1, 0.45, 1.15],
-  ];
-  if (hasBathToilet) {
-    grimeSpots.push([3.2, -0.9, 1.1], [3.3, 1.4, 1.05]);
-  }
-  const grimeGeo = trackGeo(new THREE.PlaneGeometry(1, 1));
-  for (let i = 0; i < grimeSpots.length; i++) {
-    const [gx, gz, scale] = grimeSpots[i];
-    const mat = trackMat(
-      new THREE.MeshStandardMaterial({
-        map: textures.grimePatch,
-        transparent: true,
-        opacity: 0.65,
-        roughness: 0.98,
-        depthWrite: false,
-        polygonOffset: true,
-        polygonOffsetFactor: -2,
-        polygonOffsetUnits: -2,
-      }),
-    );
-    const decal = new THREE.Mesh(grimeGeo, mat);
-    decal.rotation.x = -Math.PI / 2;
-    decal.rotation.z = (i * 1.1) % (Math.PI * 2);
-    decal.scale.set(scale, scale, 1);
-    decal.position.set(gx, 0.015, gz);
-    decal.renderOrder = 1;
-    group.add(decal);
-    grimeDecals.push({
-      mesh: decal,
-      x: gx,
-      z: gz,
-      baseOpacity: 0.85,
-      currentOpacity: 0.85,
-    });
-  }
-
-  // Heavy permanent mold & stain patches clinging to interior walls
-  const wallGrimeMat = trackMat(
-    new THREE.MeshStandardMaterial({
-      map: textures.grimePatch,
-      transparent: true,
-      opacity: 0.78,
-      roughness: 0.99,
-      depthWrite: false,
-      polygonOffset: true,
-      polygonOffsetFactor: -2,
-    }),
-  );
-  const wallGrimePlacements: Array<[number, number, number, number, number]> = [
-    [-1.45, 0.82, 2.71, Math.PI, 1.35],
-    [1.35, 0.95, 2.71, Math.PI, 1.45],
-    [-1.65, 0.78, -2.71, 0, 1.4],
-    [1.65, 1.25, -2.71, 0, 1.3],
-  ];
-  if (!hasBathToilet) {
-    wallGrimePlacements.push(
-      [2.31, 0.65, 1.55, -Math.PI / 2, 1.5],
-      [2.31, 1.35, -0.35, -Math.PI / 2, 1.65],
-      [2.31, 0.72, -1.75, -Math.PI / 2, 1.4],
-    );
-  }
-  if (!hasOshiire) {
-    wallGrimePlacements.push(
-      [-2.31, 0.75, -0.88, Math.PI / 2, 1.4],
-      [-2.31, 1.55, 1.85, Math.PI / 2, 1.5],
-    );
-  }
-  for (const [wx, wy, wz, ry, sc] of wallGrimePlacements) {
-    const wg = new THREE.Mesh(grimeGeo, wallGrimeMat);
-    wg.position.set(wx, wy, wz);
-    wg.rotation.y = ry;
-    wg.scale.set(sc, sc * 0.85, 1);
-    wg.renderOrder = 1;
-    group.add(wg);
-  }
+  // === 8. INTERACTIVE STAINS (managed manually by GameEngine — no auto-fading decals!) ===
 
   const interiorBounds = {
     minX: hasOshiire ? -3.84 : -2.32,
@@ -1561,6 +1515,12 @@ export function createApartmentDiorama(
     keepsakeBoxPos,
     keepsakeBoxProxies,
     keepsakeBoxSlotRoot,
+    cleaningDockPos,
+    cleaningDockProxies,
+    setCleaningDockHighlight: (active: boolean) => {
+      dockFrameMat.opacity = active ? 0.9 : 0.24;
+      dockFrameMat.color.setHex(active ? 0x2dd4bf : 0x14b8a6);
+    },
     setDoorOpenProgress: (t: number) => {
       const clamped = THREE.MathUtils.clamp(t, 0, 1);
       doorPivot.rotation.y = clamped * 1.85;
@@ -1585,12 +1545,8 @@ export function createApartmentDiorama(
       skyBackMat.color.setHex(tintHex);
       skyFrontMat.color.setHex(tintHex);
     },
-    updateDustLevel: (opacityMultiplier: number) => {
-      for (const d of grimeDecals) {
-        d.baseOpacity = opacityMultiplier;
-        d.currentOpacity = opacityMultiplier;
-        (d.mesh.material as THREE.MeshStandardMaterial).opacity = opacityMultiplier;
-      }
+    updateDustLevel: () => {
+      // Stains no longer fade automatically when trash is cleared; they require manual interior cleaning.
     },
     getCeilingHeightAt,
     getApartmentSupportY,

@@ -3,8 +3,10 @@ import {
   AlertTriangle,
   Archive,
   ArrowRightLeft,
+  Brush,
   Bug,
   DoorOpen,
+  Droplets,
   Eye,
   Flashlight,
   FolderOpen,
@@ -12,13 +14,19 @@ import {
   Menu,
   PackageSearch,
   RotateCcw,
+  ShieldAlert,
   ShoppingBag,
+  Sparkles,
   SprayCan,
+  Undo2,
   Volume2,
   VolumeX,
+  Wrench,
 } from 'lucide-react';
 import {
   CATEGORY_META,
+  CLEANING_TOOL_ORDER,
+  CLEANING_TOOLS,
   computeRank,
   SKILL_DEFINITIONS,
   STAGES,
@@ -26,6 +34,7 @@ import {
 import type {
   ActiveSkillId,
   ActiveSkillRuntimeHud,
+  CleaningToolId,
   GameHudState,
   SkillId,
   StageRecord,
@@ -49,6 +58,8 @@ interface GameHudProps {
   onRestart: () => void;
   onUnlockSkill: (skillId: SkillId) => void;
   onActivateSkill: (skillId: ActiveSkillId) => void;
+  onSelectCleaningTool: (toolId: CleaningToolId) => void;
+  onExitCleaningMode: () => void;
   onResetSkills: () => void;
   onResumePointerLock: () => void;
 }
@@ -68,6 +79,21 @@ function renderSkillGlyph(id: ActiveSkillId, className: string) {
       return <Magnet className={className} />;
     case 'autoSort':
       return <ArrowRightLeft className={className} />;
+  }
+}
+
+function renderCleaningToolGlyph(id: CleaningToolId, className: string) {
+  switch (id) {
+    case 'neutral_mop':
+      return <Droplets className={className} />;
+    case 'alkaline_spray':
+      return <SprayCan className={className} />;
+    case 'acid_brush':
+      return <Brush className={className} />;
+    case 'chlorine_spray':
+      return <ShieldAlert className={className} />;
+    case 'rust_scraper':
+      return <Wrench className={className} />;
   }
 }
 
@@ -247,6 +273,8 @@ export function GameHud({
   onRestart,
   onUnlockSkill,
   onActivateSkill,
+  onSelectCleaningTool,
+  onExitCleaningMode,
   onResetSkills,
   onResumePointerLock,
 }: GameHudProps) {
@@ -260,6 +288,8 @@ export function GameHud({
 
   const anyModalOpen = stageMenuOpen || skillMenuOpen;
 
+  const activeToolDef = CLEANING_TOOLS[hud.activeCleaningTool];
+
   const frontStackedItem =
     hud.heldItems.length > 0
       ? hud.heldItems[Math.min(hud.activeHandIndex, hud.heldItems.length - 1)]
@@ -269,22 +299,28 @@ export function GameHud({
     nameJa: string;
     isValuable?: boolean;
     isGokijet?: boolean;
+    cleaningToolId?: CleaningToolId;
     category?: TrashCategory;
-  } | null = hud.holdingGokijet
-    ? { nameJa: 'ゴキジェット PRO', isGokijet: true }
-    : hud.holdingTrash
-      ? {
-          nameJa: hud.holdingTrash.nameJa,
-          isValuable: hud.holdingTrash.isValuable,
-          category: hud.holdingTrash.effectiveCategory,
-        }
-      : frontStackedItem
+  } | null = hud.cleaningMode
+    ? {
+        nameJa: `${activeToolDef.nameJa}（${activeToolDef.chemicalClassJa}）`,
+        cleaningToolId: hud.activeCleaningTool,
+      }
+    : hud.holdingGokijet
+      ? { nameJa: 'ゴキジェット PRO', isGokijet: true }
+      : hud.holdingTrash
         ? {
-            nameJa: frontStackedItem.nameJa,
-            isValuable: frontStackedItem.isValuable,
-            category: frontStackedItem.effectiveCategory,
+            nameJa: hud.holdingTrash.nameJa,
+            isValuable: hud.holdingTrash.isValuable,
+            category: hud.holdingTrash.effectiveCategory,
           }
-        : null;
+        : frontStackedItem
+          ? {
+              nameJa: frontStackedItem.nameJa,
+              isValuable: frontStackedItem.isValuable,
+              category: frontStackedItem.effectiveCategory,
+            }
+          : null;
 
   if (hud.webglError) {
     return (
@@ -299,54 +335,92 @@ export function GameHud({
 
   return (
     <div className="pointer-events-none fixed inset-0 z-10 flex flex-col justify-between">
-      {/* === TOP-LEFT MENU BUTTON (Menu + Tab + Orange Dot when skill unlockable) === */}
+      {/* === TOP-LEFT MENU BUTTON + COMPACT STAIN CLEANING PROGRESS === */}
       {hud.phase !== 'title' && hud.phase !== 'gameover' && (
-        <button
-          type="button"
-          onClick={() => {
-            if (skillMenuOpen) {
-              onOpenSkillMenu(false);
-              onResumePointerLock();
-            } else {
-              onOpenSkillMenu(true);
+        <div className="fixed top-4 left-4 z-20 flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => {
+              if (skillMenuOpen) {
+                onOpenSkillMenu(false);
+                onResumePointerLock();
+              } else {
+                onOpenSkillMenu(true);
+              }
+            }}
+            aria-label="メニュー・スキルを開く (Tab)"
+            title={
+              hud.hasUnlockableSkill
+                ? '獲得可能なスキルがあります (Tab)'
+                : 'メニュー・スキル (Tab)'
             }
-          }}
-          aria-label="メニュー・スキルを開く (Tab)"
-          title={
-            hud.hasUnlockableSkill
-              ? '獲得可能なスキルがあります (Tab)'
-              : 'メニュー・スキル (Tab)'
-          }
-          className={`pointer-events-auto fixed top-4 left-4 z-20 flex h-12 min-w-12 items-center justify-center gap-1.5 rounded-xl border px-3 transition-colors cursor-pointer select-none shadow-lg ${
-            skillMenuOpen
-              ? 'border-amber-300/80 bg-[#261f0d]/92 text-amber-200'
-              : 'border-white/15 bg-[#171614]/88 text-stone-200 hover:border-white/30 hover:bg-[#22201d]'
-          }`}
-        >
-          <Menu className="h-5 w-5" />
-          <span className="font-mono-num text-xs font-black">Tab</span>
-          {hud.hasUnlockableSkill && (
-            <span
-              aria-label="獲得可能スキルあり"
-              className="pointer-events-none absolute -top-1 -right-1 h-3 w-3 rounded-full bg-orange-500 ring-2 ring-[#171614]"
-            />
+            className={`pointer-events-auto relative flex h-12 min-w-12 items-center justify-center gap-1.5 rounded-xl border px-3 transition-colors cursor-pointer select-none shadow-lg ${
+              skillMenuOpen
+                ? 'border-amber-300/80 bg-[#261f0d]/92 text-amber-200'
+                : 'border-white/15 bg-[#171614]/88 text-stone-200 hover:border-white/30 hover:bg-[#22201d]'
+            }`}
+          >
+            <Menu className="h-5 w-5" />
+            <span className="font-mono-num text-xs font-black">Tab</span>
+            {hud.hasUnlockableSkill && (
+              <span
+                aria-label="獲得可能スキルあり"
+                className="pointer-events-none absolute -top-1 -right-1 h-3 w-3 rounded-full bg-orange-500 ring-2 ring-[#171614]"
+              />
+            )}
+          </button>
+
+          {hud.phase === 'playing' && !anyModalOpen && hud.stainsTotal > 0 && (
+            <div
+              title="壁・床の室内清掃の進捗"
+              className={`pointer-events-none flex h-12 items-center gap-1.5 rounded-xl border px-3 shadow-lg select-none ${
+                hud.stainsRemaining === 0
+                  ? 'border-emerald-400/65 bg-[#102218]/90 text-emerald-200'
+                  : hud.cleaningMode
+                    ? 'border-teal-400/75 bg-[#0e2224]/92 text-teal-100'
+                    : 'border-white/12 bg-[#171614]/84 text-stone-300'
+              }`}
+            >
+              <Sparkles
+                className={`h-4 w-4 shrink-0 ${
+                  hud.stainsRemaining === 0
+                    ? 'text-emerald-300'
+                    : hud.cleaningMode
+                      ? 'text-teal-300'
+                      : 'text-stone-400'
+                }`}
+              />
+              <span className="text-[11px] font-bold">汚れ</span>
+              <span className="font-mono-num text-xs font-black text-white">
+                {hud.stainsCleaned}/{hud.stainsTotal}
+              </span>
+            </div>
           )}
-        </button>
+        </div>
       )}
 
-      {/* === TOP-CENTER ACTIVE ITEM NAME SLOT (Held > Front Stacked; Hidden when Empty) === */}
+      {/* === TOP-CENTER ACTIVE ITEM / CLEANING TOOL SLOT === */}
       {hud.phase === 'playing' && !anyModalOpen && headerDisplayItem && (
         <div
           aria-live="polite"
-          className={`pointer-events-none fixed top-4 left-1/2 z-20 flex h-12 max-w-[calc(100vw-11rem)] -translate-x-1/2 items-center gap-2 rounded-xl border px-4 shadow-lg select-none ${
-            headerDisplayItem.isValuable
-              ? 'border-amber-400/70 bg-[#1e170b]/92 text-amber-100'
-              : headerDisplayItem.isGokijet
-                ? 'border-sky-400/65 bg-[#101c28]/92 text-sky-100'
-                : 'border-white/15 bg-[#171614]/88 text-white'
+          className={`pointer-events-none fixed top-4 left-1/2 z-20 flex h-12 max-w-[calc(100vw-16rem)] -translate-x-1/2 items-center gap-2 rounded-xl border px-4 shadow-lg select-none ${
+            headerDisplayItem.cleaningToolId
+              ? 'border-teal-400/70 bg-[#0e2022]/92 text-teal-50'
+              : headerDisplayItem.isValuable
+                ? 'border-amber-400/70 bg-[#1e170b]/92 text-amber-100'
+                : headerDisplayItem.isGokijet
+                  ? 'border-sky-400/65 bg-[#101c28]/92 text-sky-100'
+                  : 'border-white/15 bg-[#171614]/88 text-white'
           }`}
         >
-          {headerDisplayItem.isValuable ? (
+          {headerDisplayItem.cleaningToolId ? (
+            <span
+              className="inline-block h-3 w-3 shrink-0 rounded-xs"
+              style={{
+                backgroundColor: CLEANING_TOOLS[headerDisplayItem.cleaningToolId].colorHex,
+              }}
+            />
+          ) : headerDisplayItem.isValuable ? (
             <PackageSearch className="h-4 w-4 shrink-0 text-amber-300" />
           ) : headerDisplayItem.isGokijet ? (
             <SprayCan className="h-4 w-4 shrink-0 text-sky-300" />
@@ -427,17 +501,24 @@ export function GameHud({
             {/* Crisp minimal FPS reticle */}
             <div
               className={`h-2.5 w-2.5 rounded-full border-2 transition-transform duration-150 ${
-                hud.isSpraying
-                  ? 'scale-150 border-sky-300 bg-sky-300/50'
+                hud.isSpraying || hud.isCleaningAction
+                  ? 'scale-150 border-teal-300 bg-teal-300/50'
                   : hud.lookTarget?.kind === 'cockroach'
                     ? 'scale-125 border-red-400 bg-red-400/40'
-                    : hud.lookTarget?.kind === 'stuffed_bag' || hud.lookTarget?.kind === 'gokijet'
-                      ? 'scale-125 border-sky-400 bg-sky-400/40'
-                      : hud.lookTarget?.kind === 'valuable' || hud.lookTarget?.kind === 'keepsake_box'
-                        ? 'scale-150 border-amber-400 bg-amber-400/50'
-                        : hud.lookTarget
-                          ? 'scale-125 border-amber-300 bg-amber-300/40'
-                          : 'border-white/85 bg-transparent'
+                    : hud.lookTarget?.kind === 'cleaning_toolkit' ||
+                        hud.lookTarget?.kind === 'cleaning_dock'
+                      ? 'scale-135 border-teal-300 bg-teal-300/45'
+                      : hud.lookTarget?.kind === 'stain'
+                        ? hud.lookTarget.stainBlocked
+                          ? 'scale-125 border-red-400 bg-red-400/40'
+                          : 'scale-135 border-teal-300 bg-teal-300/45'
+                        : hud.lookTarget?.kind === 'stuffed_bag' || hud.lookTarget?.kind === 'gokijet'
+                          ? 'scale-125 border-sky-400 bg-sky-400/40'
+                          : hud.lookTarget?.kind === 'valuable' || hud.lookTarget?.kind === 'keepsake_box'
+                            ? 'scale-150 border-amber-400 bg-amber-400/50'
+                            : hud.lookTarget
+                              ? 'scale-125 border-amber-300 bg-amber-300/40'
+                              : 'border-white/85 bg-transparent'
               }`}
               style={
                 hud.lookTarget?.category
@@ -445,24 +526,94 @@ export function GameHud({
                       borderColor: CATEGORY_META[hud.lookTarget.category].colorHex,
                       backgroundColor: `${CATEGORY_META[hud.lookTarget.category].colorHex}55`,
                     }
-                  : undefined
+                  : hud.lookTarget?.stainRecommendedTool
+                    ? {
+                        borderColor: CLEANING_TOOLS[hud.lookTarget.stainRecommendedTool].colorHex,
+                        backgroundColor: `${CLEANING_TOOLS[hud.lookTarget.stainRecommendedTool].colorHex}55`,
+                      }
+                    : undefined
               }
             />
 
-            {/* Target Label: Strictly NAME ONLY for Trash; Minimal for other world interactables */}
+            {/* Target Label: Strictly NAME ONLY for Trash; Informative Inspector for Stains & World Interactables */}
             {hud.lookTarget && hud.bagOpenProgress === 0 && (
               hud.lookTarget.kind === 'trash' ? (
                 <div className="absolute top-5 whitespace-nowrap rounded-md bg-[#171614]/84 px-2.5 py-1 text-xs font-bold text-white shadow">
                   {hud.lookTarget.nameJa}
                 </div>
+              ) : hud.lookTarget.kind === 'stain' ? (
+                <div
+                  className={`absolute top-5 min-w-52 rounded-lg border px-3 py-2 text-center shadow-xl ${
+                    hud.lookTarget.stainBlocked
+                      ? 'border-red-400/70 bg-[#251212]/94'
+                      : 'border-teal-400/60 bg-[#0f1d1f]/92'
+                  }`}
+                >
+                  <div className="flex items-center justify-center gap-1.5 text-xs font-bold text-white">
+                    <Sparkles className="h-3.5 w-3.5 shrink-0 text-teal-300" />
+                    <span>{hud.lookTarget.nameJa}</span>
+                    {hud.lookTarget.stainRecommendedTool && (
+                      <span
+                        className="ml-1 inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-black text-stone-950"
+                        style={{
+                          backgroundColor:
+                            CLEANING_TOOLS[hud.lookTarget.stainRecommendedTool].colorHex,
+                        }}
+                      >
+                        {CLEANING_TOOLS[hud.lookTarget.stainRecommendedTool].hotkey}:
+                        {CLEANING_TOOLS[hud.lookTarget.stainRecommendedTool].shortJa}
+                      </span>
+                    )}
+                  </div>
+
+                  {hud.lookTarget.stainBlocked ? (
+                    <div className="mt-1 flex items-center justify-center gap-1 text-[11px] font-bold text-red-300">
+                      <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                      <span>ゴミをどかしてから掃除しよう</span>
+                    </div>
+                  ) : (
+                    <>
+                      <div className="mt-1.5 flex items-center gap-2">
+                        <div className="h-1.5 flex-1 overflow-hidden rounded-xs bg-stone-800">
+                          <div
+                            className="h-full bg-teal-400 transition-transform duration-75 origin-left"
+                            style={{
+                              transform: `scaleX(${Math.min(1, (hud.lookTarget.stainProgressPct ?? 0) / 100)})`,
+                            }}
+                          />
+                        </div>
+                        <span className="font-mono-num text-[10px] font-black text-teal-200">
+                          {hud.lookTarget.stainProgressPct ?? 0}%
+                        </span>
+                      </div>
+
+                      {hud.lookTarget.stainResidue && hud.lookTarget.stainResidue !== 'none' && (
+                        <div className="mt-1 text-[10px] font-bold text-amber-300">
+                          {hud.lookTarget.stainResidue === 'acid'
+                            ? '⚠ 酸性洗剤付着中（塩素系はまぜるな危険）'
+                            : '⚠ 塩素系付着中（酸性洗剤はまぜるな危険）'}
+                        </div>
+                      )}
+
+                      {!hud.cleaningMode && (
+                        <div className="mt-1 text-[10px] text-stone-300">
+                          廊下の清掃ツールキットで掃除可能
+                        </div>
+                      )}
+                    </>
+                  )}
+                </div>
               ) : (
                 <div
                   className={`absolute top-5 whitespace-nowrap rounded-md border px-3 py-1.5 text-center shadow-lg ${
-                    hud.lookTarget.kind === 'valuable' || hud.lookTarget.kind === 'keepsake_box'
-                      ? 'border-amber-400/65 bg-[#1e170b]/92'
-                      : hud.lookTarget.kind === 'stuffed_bag'
-                        ? 'border-sky-400/55 bg-[#111924]/92'
-                        : 'border-white/12 bg-[#171614]/88'
+                    hud.lookTarget.kind === 'cleaning_toolkit' ||
+                    hud.lookTarget.kind === 'cleaning_dock'
+                      ? 'border-teal-400/70 bg-[#0e2123]/92'
+                      : hud.lookTarget.kind === 'valuable' || hud.lookTarget.kind === 'keepsake_box'
+                        ? 'border-amber-400/65 bg-[#1e170b]/92'
+                        : hud.lookTarget.kind === 'stuffed_bag'
+                          ? 'border-sky-400/55 bg-[#111924]/92'
+                          : 'border-white/12 bg-[#171614]/88'
                   }`}
                 >
                   <div className="flex items-center justify-center gap-1.5 text-xs font-bold text-white">
@@ -474,6 +625,10 @@ export function GameHud({
                     )}
                     {(hud.lookTarget.kind === 'door' || hud.lookTarget.kind === 'interior_door') && (
                       <DoorOpen className="h-3.5 w-3.5 text-amber-300 shrink-0" />
+                    )}
+                    {(hud.lookTarget.kind === 'cleaning_toolkit' ||
+                      hud.lookTarget.kind === 'cleaning_dock') && (
+                      <Sparkles className="h-3.5 w-3.5 text-teal-300 shrink-0" />
                     )}
                     {hud.lookTarget.kind === 'gokijet' && (
                       <SprayCan className="h-3.5 w-3.5 text-sky-300 shrink-0" />
@@ -492,6 +647,12 @@ export function GameHud({
                     )}
                     <span>{hud.lookTarget.nameJa}</span>
                   </div>
+                  {(hud.lookTarget.kind === 'cleaning_toolkit' ||
+                    hud.lookTarget.kind === 'cleaning_dock') && (
+                    <div className="mt-0.5 text-[10px] text-teal-200">
+                      {hud.lookTarget.actionHintJa}
+                    </div>
+                  )}
                 </div>
               )
             )}
@@ -550,7 +711,7 @@ export function GameHud({
                         </div>
                         <div className="mt-0.5 text-xs text-stone-400">
                           {s.layoutLabelJa} · 天気:{s.weatherLabelJa} · {s.activeCategories.length}分別 · ゴミ{s.totalItems.toLocaleString()}個
-                          {s.stuffedBagCount > 0 ? ` · 袋${s.stuffedBagCount}個` : ''} · 探し物{s.valuableCount}個 · G{s.roachCount}匹
+                          {s.stuffedBagCount > 0 ? ` · 袋${s.stuffedBagCount}個` : ''} · 汚れ{s.stains.length}箇所 · 探し物{s.valuableCount}個 · G{s.roachCount}匹
                           {rec && ` · 最高${rec.bestRank}`}
                         </div>
                       </div>
@@ -590,7 +751,8 @@ export function GameHud({
               WASD移動 · Spaceジャンプ · <span className="font-bold text-amber-300">Rライト</span> ·{' '}
               <span className="font-bold text-amber-300">左クリック：ホールド / 2回目でスタック（袋は長押し開封）</span> ·{' '}
               <span className="font-bold text-amber-300">右クリック：スローイング / 空手時はスタック取り出し / ゴキジェット噴射</span> ·{' '}
-              <span className="font-bold text-sky-300">1〜3：発動スキル</span> · Tab：メニュー
+              <span className="font-bold text-teal-300">廊下の清掃ツールキット：室内清掃モード（1〜5/ホイールで洗剤切替・左長押しで掃除・Fで戻る）</span> ·{' '}
+              <span className="font-bold text-sky-300">1〜3（清掃中はZ/X/C）：発動スキル</span> · Tab：メニュー
             </div>
 
             <button
@@ -637,7 +799,11 @@ export function GameHud({
 
       {/* === FEEDBACK TOAST (Hidden when holdThought is shown so they never overlap) === */}
       {hud.phase === 'playing' && hud.feedback && !hud.holdThought && !anyModalOpen && (
-        <div className="pointer-events-none fixed bottom-24 left-1/2 z-20 -translate-x-1/2 px-4">
+        <div
+          className={`pointer-events-none fixed left-1/2 z-20 -translate-x-1/2 px-4 ${
+            hud.cleaningMode ? 'bottom-28' : 'bottom-24'
+          }`}
+        >
           <div
             className={`rounded-lg border px-4 py-2 text-center shadow-lg ${
               hud.feedback.type === 'wrong'
@@ -659,8 +825,92 @@ export function GameHud({
         </div>
       )}
 
-      {/* === BOTTOM-CENTER ACTIVE SKILL ICONS ONLY (1-9 Hotkeys + Circular Clock Gauges) === */}
-      {hud.phase === 'playing' && !anyModalOpen && hud.activeSkills.length > 0 && (
+      {/* === BOTTOM-CENTER: CLEANING TOOLBAR (Cleaning Mode) OR ACTIVE SKILL ICONS (Normal Mode) === */}
+      {hud.phase === 'playing' && !anyModalOpen && hud.cleaningMode && (
+        <div className="pointer-events-auto fixed bottom-4 left-1/2 z-20 flex max-w-[calc(100vw-2rem)] -translate-x-1/2 items-end gap-3">
+          {/* 5 Chemical Cleaning Tool Slots (1-5 / Mouse Wheel) */}
+          <div className="flex items-center gap-1.5 rounded-xl border border-teal-400/35 bg-[#10191a]/92 p-1.5 shadow-2xl">
+            {CLEANING_TOOL_ORDER.map((toolId) => {
+              const tDef = CLEANING_TOOLS[toolId];
+              const selected = hud.activeCleaningTool === toolId;
+              return (
+                <button
+                  key={toolId}
+                  type="button"
+                  onClick={() => onSelectCleaningTool(toolId)}
+                  title={`${tDef.hotkey}: ${tDef.nameJa}（${tDef.chemicalClassJa}） — ${tDef.descJa}`}
+                  className={`relative flex h-16 w-20 flex-col items-center justify-center rounded-lg border px-1.5 transition-all cursor-pointer select-none sm:w-24 ${
+                    selected
+                      ? 'bg-[#192b2d] text-white shadow-lg'
+                      : 'border-white/10 bg-[#151717]/85 text-stone-400 hover:border-white/25 hover:text-stone-200'
+                  }`}
+                  style={
+                    selected
+                      ? {
+                          borderColor: tDef.colorHex,
+                          boxShadow: `0 0 0 1px ${tDef.colorHex}55`,
+                        }
+                      : undefined
+                  }
+                >
+                  <span
+                    className="font-mono-num absolute top-1 left-1.5 text-[10px] font-black leading-none"
+                    style={{ color: selected ? tDef.colorHex : '#78716c' }}
+                  >
+                    {tDef.hotkey}
+                  </span>
+                  <span
+                    className="mt-0.5"
+                    style={{ color: selected ? tDef.colorHex : undefined }}
+                  >
+                    {renderCleaningToolGlyph(toolId, 'h-5 w-5')}
+                  </span>
+                  <span className="mt-1 w-full truncate text-center text-[10px] font-bold leading-tight">
+                    {tDef.shortJa}
+                  </span>
+                  <span
+                    className="mt-0.5 h-1 w-8 rounded-full"
+                    style={{
+                      backgroundColor: selected ? tDef.colorHex : 'rgba(255,255,255,0.12)',
+                    }}
+                  />
+                </button>
+              );
+            })}
+
+            <button
+              type="button"
+              onClick={onExitCleaningMode}
+              title="片付けモードに戻る (F)"
+              className="ml-1 flex h-16 flex-col items-center justify-center gap-1 rounded-lg border border-white/15 bg-stone-900/90 px-2.5 text-stone-200 transition-colors hover:border-amber-400/70 hover:text-amber-200 cursor-pointer select-none whitespace-nowrap"
+            >
+              <Undo2 className="h-4 w-4" />
+              <span className="text-[10px] font-black">片付け[F]</span>
+            </button>
+          </div>
+
+          {/* Active Skills Accessible via Z / X / C during Cleaning Mode */}
+          {hud.activeSkills.length > 0 && (
+            <div className="hidden items-center gap-1.5 sm:flex">
+              {hud.activeSkills.map((sk) => (
+                <ActiveSkillIconButton
+                  key={sk.id}
+                  skill={sk}
+                  onClick={() => {
+                    if (sk.level === 0) {
+                      onOpenSkillMenu(true);
+                    } else {
+                      onActivateSkill(sk.id);
+                    }
+                  }}
+                />
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {hud.phase === 'playing' && !anyModalOpen && !hud.cleaningMode && hud.activeSkills.length > 0 && (
         <div className="pointer-events-auto fixed bottom-5 left-1/2 z-20 flex -translate-x-1/2 items-center gap-2.5">
           {hud.activeSkills.map((sk) => (
             <ActiveSkillIconButton
@@ -686,7 +936,7 @@ export function GameHud({
               <div>
                 <h2 className="text-lg font-black text-white">清掃員スキル解放</h2>
                 <p className="mt-0.5 text-xs text-stone-400">
-                  ゴミ袋満タン・探し物回収・ゴキブリ全滅でSP獲得。発動型スキルは1〜9キーで発動。
+                  ゴミ袋満タン・汚れ3箇所清掃・探し物回収・ゴキブリ全滅でSP獲得。発動型スキルは1〜3キー（清掃中はZ/X/C）で発動。
                 </p>
               </div>
               <div className="flex items-center gap-3 shrink-0">
@@ -889,7 +1139,7 @@ export function GameHud({
               <div>
                 <h2 className="text-xl font-black text-white">{stage.titleJa}</h2>
                 <p className="mt-0.5 text-xs text-stone-300">
-                  ゴミ分別・探し物回収・ゴキブリ駆除をすべて完了しました！
+                  ゴミ分別・探し物回収・ゴキブリ駆除・室内汚れ清掃をすべて完了しました！
                 </p>
               </div>
               <div className="text-right">
@@ -912,12 +1162,18 @@ export function GameHud({
                 <span className="font-mono-num font-bold text-white">{accuracy}%</span>
               </div>
               <div className="flex items-baseline justify-between">
+                <span className="text-xs text-stone-400">室内汚れ清掃</span>
+                <span className="font-mono-num font-bold text-teal-300">
+                  {hud.stainsCleaned}/{hud.stainsTotal}箇所
+                </span>
+              </div>
+              <div className="flex items-baseline justify-between">
                 <span className="text-xs text-stone-400">探し物 / 駆除G</span>
                 <span className="font-mono-num font-bold text-stone-200">
                   {hud.valuablesRecovered}/{hud.valuablesTotal} · {hud.roachesTotal}匹
                 </span>
               </div>
-              <div className="flex items-baseline justify-between">
+              <div className="col-span-2 flex items-baseline justify-between border-t border-white/8 pt-2">
                 <span className="text-xs text-stone-400">現在の所持SP</span>
                 <span className="font-mono-num font-bold text-amber-300">
                   {hud.skillPoints} SP
@@ -1001,7 +1257,7 @@ export function GameHud({
                     </div>
                     <p className="mt-1 text-xs text-stone-400">
                       {s.layoutLabelJa} · ゴミ{s.totalItems.toLocaleString()}個
-                      {s.stuffedBagCount > 0 ? ` · ゴミ袋${s.stuffedBagCount}個` : ''} · 探し物{s.valuableCount}個 · G{s.roachCount}匹
+                      {s.stuffedBagCount > 0 ? ` · ゴミ袋${s.stuffedBagCount}個` : ''} · 汚れ{s.stains.length}箇所 · 探し物{s.valuableCount}個 · G{s.roachCount}匹
                     </p>
                     <div className="mt-2 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px] text-stone-300">
                       {s.activeCategories.map((cat) => (

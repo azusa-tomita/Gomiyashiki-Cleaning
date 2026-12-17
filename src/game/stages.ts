@@ -2,11 +2,16 @@ import type {
   ActiveSkillId,
   ActiveSkillLevelSpec,
   CategoryMeta,
+  ChemicalResidue,
+  CleaningToolDefinition,
+  CleaningToolId,
   PersistentSave,
   SkillDefinition,
   SkillLevels,
   StageConfig,
   StageRecord,
+  StainDefinition,
+  StainKind,
   TrashCategory,
   TrashDefinition,
   TrashKind,
@@ -27,6 +32,239 @@ export const DEFAULT_SKILLS: SkillLevels = {
 };
 
 export const ACTIVE_SKILL_ORDER: ActiveSkillId[] = ['colorSense', 'magnet', 'autoSort'];
+
+export const CLEANING_TOOL_ORDER: CleaningToolId[] = [
+  'neutral_mop',
+  'alkaline_spray',
+  'acid_brush',
+  'chlorine_spray',
+  'rust_scraper',
+];
+
+export const CLEANING_TOOLS: Record<CleaningToolId, CleaningToolDefinition> = {
+  neutral_mop: {
+    id: 'neutral_mop',
+    hotkey: '1',
+    nameJa: '中性洗剤＋モップ',
+    shortJa: '中性モップ',
+    chemicalClassJa: '中性',
+    descJa: 'ホコリ・食べこぼし・浅い赤カビを優しく拭き落とす万能モップ。',
+    targetSummaryJa: 'ホコリ・食べこぼし・赤カビ',
+    colorHex: '#22C55E',
+    colorNum: 0x22c55e,
+    actionVerbJa: 'こすり拭き',
+  },
+  alkaline_spray: {
+    id: 'alkaline_spray',
+    hotkey: '2',
+    nameJa: 'アルカリ洗剤＋クロス',
+    shortJa: 'アルカリ',
+    chemicalClassJa: 'アルカリ性',
+    descJa: 'キッチンの油汚れや壁紙のタバコのヤニ・皮脂を強力に分解。',
+    targetSummaryJa: '油汚れ・ヤニ・皮脂',
+    colorHex: '#F59E0B',
+    colorNum: 0xf59e0b,
+    actionVerbJa: '噴射＆拭き取り',
+  },
+  acid_brush: {
+    id: 'acid_brush',
+    hotkey: '3',
+    nameJa: '酸性洗剤＋ブラシ',
+    shortJa: '酸性ブラシ',
+    chemicalClassJa: '酸性',
+    descJa: '浴室の白い水垢・石鹸カス・トイレの尿石を中和して削り落とす（※塩素系と混ぜるな危険）。',
+    targetSummaryJa: '水垢・石鹸カス・尿石',
+    colorHex: '#0EA5E9',
+    colorNum: 0x0ea5e9,
+    actionVerbJa: '酸洗い＆ブラッシング',
+  },
+  chlorine_spray: {
+    id: 'chlorine_spray',
+    hotkey: '4',
+    nameJa: '塩素系カビ取りスプレー',
+    shortJa: 'カビ取り泡',
+    chemicalClassJa: '塩素系',
+    descJa: '根深い黒カビを密着泡で根元から漂白分解（※酸性洗剤と混ぜるな危険）。',
+    targetSummaryJa: '黒カビ（根深カビ）',
+    colorHex: '#A3E635',
+    colorNum: 0xa3e635,
+    actionVerbJa: '塩素泡噴射',
+  },
+  rust_scraper: {
+    id: 'rust_scraper',
+    hotkey: '5',
+    nameJa: 'サビ取り剤＋スクレーパー',
+    shortJa: 'サビ取り',
+    chemicalClassJa: '還元剤',
+    descJa: '赤サビ・もらいサビに紫色に反応して浮かせ、スクレーパーで一気に削り落とす。',
+    targetSummaryJa: '赤サビ・もらいサビ',
+    colorHex: '#A855F7',
+    colorNum: 0xa855f7,
+    actionVerbJa: '紫反応＆削り落とし',
+  },
+};
+
+export const STAIN_DEFINITIONS: Record<StainKind, StainDefinition> = {
+  dust_spill: {
+    kind: 'dust_spill',
+    nameJa: 'ホコリ・食べこぼし',
+    shortJa: '軽い汚れ',
+    properTool: 'neutral_mop',
+    descJa: '床に積もったホコリと乾いた飲み物のシミ。',
+    hintJa: '中性洗剤＋モップ [1] でサッと落ちます',
+    colorHex: '#22C55E',
+    colorNum: 0x22c55e,
+    defaultRadius: 0.56,
+  },
+  pink_mold: {
+    kind: 'pink_mold',
+    nameJa: '赤カビ（ピンクぬめり）',
+    shortJa: '赤カビ',
+    properTool: 'neutral_mop',
+    descJa: '水回りのピンク色の酵母菌ぬめり。根が浅くこすり洗いで落ちる。',
+    hintJa: '根が浅い赤カビは中性洗剤＋モップ [1] でこすり落とせます',
+    colorHex: '#22C55E',
+    colorNum: 0x22c55e,
+    defaultRadius: 0.44,
+  },
+  oil_grease: {
+    kind: 'oil_grease',
+    nameJa: 'べっとり油汚れ',
+    shortJa: '油汚れ',
+    properTool: 'alkaline_spray',
+    descJa: '調理油が酸化して固まった茶色いベタつき汚れ。',
+    hintJa: '油にはアルカリ洗剤＋クロス [2] が効果的！',
+    colorHex: '#F59E0B',
+    colorNum: 0xf59e0b,
+    defaultRadius: 0.54,
+  },
+  nicotine_tar: {
+    kind: 'nicotine_tar',
+    nameJa: 'タバコのヤニ・皮脂汚れ',
+    shortJa: 'ヤニ・皮脂',
+    properTool: 'alkaline_spray',
+    descJa: '壁紙やスイッチ周りにこびりついた黄ばみ・ヤニ跡。',
+    hintJa: '酸性のヤニ・皮脂にはアルカリ洗剤＋クロス [2] が効きます',
+    colorHex: '#F59E0B',
+    colorNum: 0xf59e0b,
+    defaultRadius: 0.56,
+  },
+  water_scale: {
+    kind: 'water_scale',
+    nameJa: '白い水垢・石鹸カス',
+    shortJa: '水垢',
+    properTool: 'acid_brush',
+    descJa: '水道水のミネラルが固まったウロコ状のアルカリ性汚れ。',
+    hintJa: '水垢・石鹸カスは酸性洗剤＋ブラシ [3] で中和分解！',
+    colorHex: '#0EA5E9',
+    colorNum: 0x0ea5e9,
+    defaultRadius: 0.48,
+  },
+  urine_stone: {
+    kind: 'urine_stone',
+    nameJa: 'こびりついた尿石汚れ',
+    shortJa: '尿石',
+    properTool: 'acid_brush',
+    descJa: 'トイレ周りに固着した黄褐色のアルカリ性尿石。',
+    hintJa: '尿石は酸性洗剤＋ブラシ [3] で溶かして落とそう！',
+    colorHex: '#0EA5E9',
+    colorNum: 0x0ea5e9,
+    defaultRadius: 0.46,
+  },
+  black_mold: {
+    kind: 'black_mold',
+    nameJa: '根深い黒カビ',
+    shortJa: '黒カビ',
+    properTool: 'chlorine_spray',
+    descJa: '湿気の奥まで根を張った頑固な黒カビ。こすると胞子が広がる。',
+    hintJa: '黒カビは塩素系カビ取りスプレー [4] で漂白分解！',
+    colorHex: '#A3E635',
+    colorNum: 0xa3e635,
+    defaultRadius: 0.52,
+  },
+  rust: {
+    kind: 'rust',
+    nameJa: '赤サビ・もらいサビ',
+    shortJa: '赤サビ',
+    properTool: 'rust_scraper',
+    descJa: '濡れた缶や金属から移った赤茶色のサビ跡。',
+    hintJa: 'サビ取り剤＋スクレーパー [5] で紫に反応させて削ろう！',
+    colorHex: '#A855F7',
+    colorNum: 0xa855f7,
+    defaultRadius: 0.42,
+  },
+};
+
+export interface CleaningMatchResult {
+  outcome: 'optimal' | 'spread' | 'ineffective' | 'danger_mix';
+  ratePerSec: number;
+  spreadPerSec: number;
+  hintJa: string;
+}
+
+export function evaluateCleaningMatch(
+  stainKind: StainKind,
+  toolId: CleaningToolId,
+  existingResidue: ChemicalResidue,
+): CleaningMatchResult {
+  // Real-world safety rule: NEVER mix Chlorine bleach & Acid detergent!
+  if (
+    (existingResidue === 'chlorine' && toolId === 'acid_brush') ||
+    (existingResidue === 'acid' && toolId === 'chlorine_spray')
+  ) {
+    return {
+      outcome: 'danger_mix',
+      ratePerSec: 0,
+      spreadPerSec: 0,
+      hintJa: 'まぜるな危険！塩素系と酸性洗剤を混ぜると有毒ガスが発生します（中性モップ[1]で拭き取ってリセット）',
+    };
+  }
+
+  const def = STAIN_DEFINITIONS[stainKind];
+  if (toolId === def.properTool) {
+    return {
+      outcome: 'optimal',
+      ratePerSec: stainKind === 'black_mold' || stainKind === 'rust' ? 0.38 : 0.44,
+      spreadPerSec: 0,
+      hintJa: `${CLEANING_TOOLS[toolId].shortJa}がよく効いている！`,
+    };
+  }
+
+  // Spread/worsen physical feedback cases
+  if (stainKind === 'black_mold' && toolId === 'neutral_mop') {
+    return {
+      outcome: 'spread',
+      ratePerSec: 0.015,
+      spreadPerSec: 0.14,
+      hintJa: 'モップでこすると黒カビの胞子が広がってしまう！塩素系カビ取り[4]を使おう',
+    };
+  }
+  if (stainKind === 'oil_grease' && (toolId === 'acid_brush' || toolId === 'neutral_mop')) {
+    return {
+      outcome: 'spread',
+      ratePerSec: 0.02,
+      spreadPerSec: 0.11,
+      hintJa: '油が弾かれてベタつきが広がる…アルカリ洗剤＋クロス[2]で分解しよう',
+    };
+  }
+  if (stainKind === 'nicotine_tar' && toolId === 'acid_brush') {
+    return {
+      outcome: 'spread',
+      ratePerSec: 0.018,
+      spreadPerSec: 0.09,
+      hintJa: 'ヤニに酸性は効かずシミが広がる…アルカリ洗剤＋クロス[2]を使おう',
+    };
+  }
+
+  // General ineffective mismatch
+  const properName = `${CLEANING_TOOLS[def.properTool].nameJa}[${CLEANING_TOOLS[def.properTool].hotkey}]`;
+  return {
+    outcome: 'ineffective',
+    ratePerSec: 0.022,
+    spreadPerSec: 0,
+    hintJa: `この汚れにはほとんど効かない…${properName}に切り替えよう`,
+  };
+}
 
 export const CATEGORY_META: Record<TrashCategory, CategoryMeta> = {
   burnable: {
@@ -191,7 +429,7 @@ export const SKILL_DEFINITIONS: SkillDefinition[] = [
     isActive: true,
     hotkeyLabel: '1',
     nameJa: '仕分けアイ（発動スキル）',
-    descJa: '【1キー発動】部屋のゴミに分別カラーの種別サークルを表示。Lv2でゴミ山の奥まで透視、Lv3で時間延長、Lv4でCT短縮。',
+    descJa: '【1キー(清掃中Z)発動】ゴミの分別サークルと、清掃モード中は残りの汚れ位置・適正洗剤カラーをゴミ山の奥までハイライト表示！',
     maxLevel: 4,
     costs: [2, 5, 7, 10],
     levelLabels: [
@@ -250,7 +488,7 @@ export const SKILL_DEFINITIONS: SkillDefinition[] = [
     id: 'reach',
     isActive: false,
     nameJa: 'ロングリーチ（パッシブ・常時発動）',
-    descJa: 'ゴミを掴む距離と開封・回収のリーチが常時伸びます。押し入れやロフトの奥にも手が届きます。',
+    descJa: 'ゴミを掴む距離・開封・回収・室内清掃のリーチが常時伸びます。高い壁のヤニや押し入れの奥にも届きます。',
     maxLevel: 4,
     costs: [2, 4, 6, 8],
     levelLabels: ['2.5m（初期）', '3.1m', '3.7m', '4.3m', '5.0m'],
@@ -669,13 +907,23 @@ export const STAGES: StageConfig[] = [
     roachCount: 4,
     pileMaxLayers: 11,
     dustOpacity: 0.78,
-    targetTimeSec: 220,
+    targetTimeSec: 260,
+    stains: [
+      // Stage 1 (1R): 3 stain types — dust_spill, oil_grease, nicotine_tar (7 stains)
+      { kind: 'dust_spill', x: -0.45, y: 0.015, z: 1.05, nx: 0, ny: 1, nz: 0, radius: 0.58 },
+      { kind: 'dust_spill', x: -0.92, y: 0.015, z: -1.45, nx: 0, ny: 1, nz: 0, radius: 0.56 },
+      { kind: 'oil_grease', x: -1.18, y: 0.015, z: 0.88, nx: 0, ny: 1, nz: 0, radius: 0.54 },
+      { kind: 'oil_grease', x: -2.30, y: 1.24, z: 0.76, nx: 1, ny: 0, nz: 0, radius: 0.44 },
+      { kind: 'nicotine_tar', x: 2.31, y: 1.32, z: 1.65, nx: -1, ny: 0, nz: 0, radius: 0.56 },
+      { kind: 'nicotine_tar', x: 1.32, y: 1.18, z: 2.71, nx: 0, ny: 0, nz: -1, radius: 0.54 },
+      { kind: 'nicotine_tar', x: -1.62, y: 1.12, z: -2.71, nx: 0, ny: 0, nz: 1, radius: 0.54 },
+    ],
   },
   {
     id: 'stage-2',
     code: '案件 02',
     titleJa: 'ロフト付き 1R（中級・5分別）',
-    subtitleJa: 'どんより曇り空のロフト付き1R！暗い奥はライト(R)で照らし、ロフトの上までゴミと探し物を回収せよ。',
+    subtitleJa: 'どんより曇り空のロフト付き1R！暗い奥はライト(R)で照らし、ロフトの上までゴミ・探し物・赤カビ＆サビ汚れを一掃せよ。',
     difficultyJa: '中級',
     layoutId: 'loft_1r',
     layoutLabelJa: '1R＋ロフト',
@@ -688,13 +936,26 @@ export const STAGES: StageConfig[] = [
     roachCount: 6,
     pileMaxLayers: 13,
     dustOpacity: 0.85,
-    targetTimeSec: 360,
+    targetTimeSec: 420,
+    stains: [
+      // Stage 2 (Loft 1R): adds pink_mold & rust (10 stains)
+      { kind: 'dust_spill', x: 0.45, y: 0.015, z: 1.18, nx: 0, ny: 1, nz: 0, radius: 0.58 },
+      { kind: 'dust_spill', x: 0.35, y: 1.995, z: -1.85, nx: 0, ny: 1, nz: 0, radius: 0.58 },
+      { kind: 'oil_grease', x: -1.25, y: 0.015, z: 0.92, nx: 0, ny: 1, nz: 0, radius: 0.54 },
+      { kind: 'oil_grease', x: -2.30, y: 1.24, z: 0.68, nx: 1, ny: 0, nz: 0, radius: 0.44 },
+      { kind: 'nicotine_tar', x: 2.31, y: 1.32, z: 1.62, nx: -1, ny: 0, nz: 0, radius: 0.56 },
+      { kind: 'nicotine_tar', x: 1.52, y: 2.82, z: -2.71, nx: 0, ny: 0, nz: 1, radius: 0.54 },
+      { kind: 'pink_mold', x: -2.30, y: 1.08, z: 1.32, nx: 1, ny: 0, nz: 0, radius: 0.42 },
+      { kind: 'pink_mold', x: -0.95, y: 0.015, z: 1.48, nx: 0, ny: 1, nz: 0, radius: 0.45 },
+      { kind: 'rust', x: -1.12, y: 0.015, z: 2.25, nx: 0, ny: 1, nz: 0, radius: 0.44 },
+      { kind: 'rust', x: -1.22, y: 1.995, z: -1.92, nx: 0, ny: 1, nz: 0, radius: 0.44 },
+    ],
   },
   {
     id: 'stage-3',
     code: '案件 03',
     titleJa: 'バス・トイレ別 1K（上級・7分別）',
-    subtitleJa: '冷たい雨が降る1K！薄暗い浴室・トイレ奥に積まれたパンパン袋を開封し、ビン・電池まで一掃せよ。',
+    subtitleJa: '冷たい雨が降る1K！浴室の黒カビ・水垢、トイレの尿石まで適正洗剤でピカピカに仕上げよ。',
     difficultyJa: '上級',
     layoutId: 'bath_toilet_1k',
     layoutLabelJa: '1K（バス・トイレ別）',
@@ -715,13 +976,31 @@ export const STAGES: StageConfig[] = [
     roachCount: 9,
     pileMaxLayers: 16,
     dustOpacity: 0.92,
-    targetTimeSec: 650,
+    targetTimeSec: 740,
+    stains: [
+      // Stage 3 (Bath/Toilet 1K): adds black_mold, water_scale, urine_stone (13 stains)
+      { kind: 'dust_spill', x: -0.35, y: 0.015, z: 0.92, nx: 0, ny: 1, nz: 0, radius: 0.58 },
+      { kind: 'oil_grease', x: -1.22, y: 0.015, z: 0.95, nx: 0, ny: 1, nz: 0, radius: 0.54 },
+      { kind: 'oil_grease', x: -2.30, y: 1.24, z: 0.72, nx: 1, ny: 0, nz: 0, radius: 0.44 },
+      { kind: 'nicotine_tar', x: 1.32, y: 1.24, z: 2.71, nx: 0, ny: 0, nz: -1, radius: 0.56 },
+      { kind: 'nicotine_tar', x: -1.62, y: 1.18, z: -2.71, nx: 0, ny: 0, nz: 1, radius: 0.54 },
+      { kind: 'rust', x: -1.08, y: 0.015, z: 2.24, nx: 0, ny: 1, nz: 0, radius: 0.44 },
+      // Bathroom (x: 2.55..4.45, z: -2.7..0.14)
+      { kind: 'pink_mold', x: 3.35, y: 0.52, z: 0.14, nx: 0, ny: 0, nz: -1, radius: 0.44 },
+      { kind: 'water_scale', x: 4.47, y: 1.22, z: -0.98, nx: -1, ny: 0, nz: 0, radius: 0.50 },
+      { kind: 'water_scale', x: 3.92, y: 0.34, z: -1.62, nx: 0, ny: 0, nz: 1, radius: 0.44 },
+      { kind: 'black_mold', x: 3.12, y: 0.96, z: -2.71, nx: 0, ny: 0, nz: 1, radius: 0.54 },
+      { kind: 'black_mold', x: 3.04, y: 0.015, z: -0.96, nx: 0, ny: 1, nz: 0, radius: 0.50 },
+      // Toilet (x: 2.55..4.45, z: 0.3..2.7)
+      { kind: 'urine_stone', x: 3.42, y: 0.015, z: 1.52, nx: 0, ny: 1, nz: 0, radius: 0.46 },
+      { kind: 'urine_stone', x: 3.74, y: 0.62, z: 2.71, nx: 0, ny: 0, nz: -1, radius: 0.46 },
+    ],
   },
   {
     id: 'stage-4',
     code: '案件 04',
     titleJa: '築30年 魔窟フル間取り（極限・天井まで満杯）',
-    subtitleJa: '本降りの雨で闇に沈んだ全室に最大1,200個＋パンパン袋20個！ライトと全スキルを駆使して挑め。',
+    subtitleJa: '本降りの雨で闇に沈んだ全室に最大1,200個＋押し入れ・浴室・トイレの全種汚れ！ライトと全スキル＆清掃ツールを駆使せよ。',
     difficultyJa: '極限',
     layoutId: 'oshiire_mega',
     layoutLabelJa: '1DK（ロフト・押し入れ・バストイレ別）',
@@ -745,7 +1024,30 @@ export const STAGES: StageConfig[] = [
     roachCount: 14,
     pileMaxLayers: 28,
     dustOpacity: 0.97,
-    targetTimeSec: 2600,
+    targetTimeSec: 2800,
+    stains: [
+      // Stage 4 (Full 1DK: Main + Loft + Oshiire + Bath + Toilet — ALL 8 stain kinds, 17 stains)
+      { kind: 'dust_spill', x: 0.42, y: 0.015, z: 1.12, nx: 0, ny: 1, nz: 0, radius: 0.58 },
+      { kind: 'dust_spill', x: 0.35, y: 1.995, z: -1.85, nx: 0, ny: 1, nz: 0, radius: 0.58 },
+      { kind: 'oil_grease', x: -1.24, y: 0.015, z: 0.94, nx: 0, ny: 1, nz: 0, radius: 0.56 },
+      { kind: 'oil_grease', x: -2.30, y: 1.24, z: 0.76, nx: 1, ny: 0, nz: 0, radius: 0.46 },
+      { kind: 'nicotine_tar', x: 1.32, y: 1.24, z: 2.71, nx: 0, ny: 0, nz: -1, radius: 0.58 },
+      { kind: 'nicotine_tar', x: 1.48, y: 2.84, z: -2.71, nx: 0, ny: 0, nz: 1, radius: 0.56 },
+      { kind: 'pink_mold', x: -2.30, y: 1.08, z: 1.32, nx: 1, ny: 0, nz: 0, radius: 0.42 },
+      { kind: 'rust', x: -1.08, y: 0.015, z: 2.25, nx: 0, ny: 1, nz: 0, radius: 0.44 },
+      // Oshiire closet (x: -3.86..-2.5, z: -2.55..-0.65)
+      { kind: 'black_mold', x: -3.86, y: 0.56, z: -1.56, nx: 1, ny: 0, nz: 0, radius: 0.54 },
+      { kind: 'black_mold', x: -3.86, y: 1.62, z: -1.82, nx: 1, ny: 0, nz: 0, radius: 0.52 },
+      { kind: 'rust', x: -3.14, y: 0.015, z: -1.28, nx: 0, ny: 1, nz: 0, radius: 0.46 },
+      // Bathroom
+      { kind: 'pink_mold', x: 3.35, y: 0.52, z: 0.14, nx: 0, ny: 0, nz: -1, radius: 0.44 },
+      { kind: 'water_scale', x: 4.47, y: 1.22, z: -0.98, nx: -1, ny: 0, nz: 0, radius: 0.50 },
+      { kind: 'water_scale', x: 3.92, y: 0.34, z: -1.62, nx: 0, ny: 0, nz: 1, radius: 0.44 },
+      { kind: 'black_mold', x: 3.12, y: 0.96, z: -2.71, nx: 0, ny: 0, nz: 1, radius: 0.54 },
+      // Toilet
+      { kind: 'urine_stone', x: 3.42, y: 0.015, z: 1.52, nx: 0, ny: 1, nz: 0, radius: 0.46 },
+      { kind: 'urine_stone', x: 3.74, y: 0.62, z: 2.71, nx: 0, ny: 0, nz: -1, radius: 0.46 },
+    ],
   },
 ];
 

@@ -510,6 +510,186 @@ export class SoundEngine {
     noise.start(now);
   }
 
+  public playToolSwap() {
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(520, now);
+    osc.frequency.exponentialRampToValueAtTime(780, now + 0.045);
+    gain.gain.setValueAtTime(0.09, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.06);
+    osc.connect(gain).connect(ctx.destination);
+    osc.start(now);
+    osc.stop(now + 0.065);
+  }
+
+  /** Wet scrub / mop / brush friction sound; dull & muffled when wrong tool is used */
+  public playCleanScrub(isEffective: boolean) {
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    const dur = 0.13;
+    const bufferSize = Math.floor(ctx.sampleRate * dur);
+    const buffer = ctx.createBuffer(1, bufferSize, ctx.sampleRate);
+    const data = buffer.getChannelData(0);
+    for (let i = 0; i < bufferSize; i++) {
+      const env = Math.sin((i / bufferSize) * Math.PI);
+      data[i] = (Math.random() * 2 - 1) * env;
+    }
+    const noise = ctx.createBufferSource();
+    noise.buffer = buffer;
+
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'bandpass';
+    filter.frequency.setValueAtTime(isEffective ? 1450 : 420, now);
+    filter.frequency.linearRampToValueAtTime(isEffective ? 2100 : 320, now + dur);
+    filter.Q.setValueAtTime(isEffective ? 1.8 : 2.8, now);
+
+    const gain = ctx.createGain();
+    gain.gain.setValueAtTime(isEffective ? 0.13 : 0.09, now);
+    gain.gain.exponentialRampToValueAtTime(0.002, now + dur);
+    noise.connect(filter).connect(gain).connect(ctx.destination);
+    noise.start(now);
+
+    if (!isEffective) {
+      // Subtle dull squelch thud signaling poor effectiveness
+      const thud = ctx.createOscillator();
+      const tGain = ctx.createGain();
+      thud.type = 'sine';
+      thud.frequency.setValueAtTime(140, now);
+      thud.frequency.exponentialRampToValueAtTime(88, now + 0.09);
+      tGain.gain.setValueAtTime(0.08, now);
+      tGain.gain.exponentialRampToValueAtTime(0.001, now + 0.1);
+      thud.connect(tGain).connect(ctx.destination);
+      thud.start(now);
+      thud.stop(now + 0.11);
+    }
+  }
+
+  /** Trigger detergent / bleach foam spray sound */
+  public playCleanSpray(isFoamy: boolean, isEffective: boolean) {
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    const dur = 0.14;
+    const bufferSize = Math.floor(ctx.sampleRate * dur);
+    const buffer = ctx.createBuffer(1, bufferSize, ctx.sampleRate);
+    const data = buffer.getChannelData(0);
+    for (let i = 0; i < bufferSize; i++) {
+      const fizz = isFoamy ? 0.75 + 0.25 * Math.sin(i * 0.22) : 1;
+      data[i] = (Math.random() * 2 - 1) * fizz * (1 - (i / bufferSize) * 0.45);
+    }
+    const noise = ctx.createBufferSource();
+    noise.buffer = buffer;
+
+    const filter = ctx.createBiquadFilter();
+    filter.type = isEffective ? 'highpass' : 'bandpass';
+    filter.frequency.setValueAtTime(isEffective ? (isFoamy ? 2200 : 2800) : 760, now);
+    if (!isEffective) filter.Q.setValueAtTime(2.2, now);
+
+    const gain = ctx.createGain();
+    gain.gain.setValueAtTime(isEffective ? 0.11 : 0.07, now);
+    gain.gain.exponentialRampToValueAtTime(0.003, now + dur);
+    noise.connect(filter).connect(gain).connect(ctx.destination);
+    noise.start(now);
+  }
+
+  /** Metallic rust scraper rasp + chemical fizz */
+  public playCleanScrape(isEffective: boolean) {
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    const dur = 0.12;
+    const bufferSize = Math.floor(ctx.sampleRate * dur);
+    const buffer = ctx.createBuffer(1, bufferSize, ctx.sampleRate);
+    const data = buffer.getChannelData(0);
+    for (let i = 0; i < bufferSize; i++) {
+      data[i] = (Math.random() * 2 - 1) * Math.sin((i / bufferSize) * Math.PI);
+    }
+    const noise = ctx.createBufferSource();
+    noise.buffer = buffer;
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'bandpass';
+    filter.frequency.setValueAtTime(isEffective ? 3200 : 560, now);
+    filter.Q.setValueAtTime(isEffective ? 4.2 : 2.5, now);
+    const gain = ctx.createGain();
+    gain.gain.setValueAtTime(isEffective ? 0.13 : 0.08, now);
+    gain.gain.exponentialRampToValueAtTime(0.002, now + dur);
+    noise.connect(filter).connect(gain).connect(ctx.destination);
+    noise.start(now);
+
+    if (isEffective) {
+      const rasp = ctx.createOscillator();
+      const rGain = ctx.createGain();
+      rasp.type = 'sawtooth';
+      rasp.frequency.setValueAtTime(880, now);
+      rasp.frequency.linearRampToValueAtTime(1120, now + 0.08);
+      rGain.gain.setValueAtTime(0.032, now);
+      rGain.gain.exponentialRampToValueAtTime(0.001, now + 0.09);
+      rasp.connect(rGain).connect(ctx.destination);
+      rasp.start(now);
+      rasp.stop(now + 0.095);
+    }
+  }
+
+  /** Iconic bright crystalline "チン！" bell chime when a stain snaps to 100% clean! */
+  public playCleanSparkleDing() {
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+
+    // Bright Japanese sparkle bell harmonics (C7 + G7 + C8 shimmer)
+    const freqs = [2093.0, 3135.96, 4186.01];
+    const gains = [0.16, 0.09, 0.055];
+    freqs.forEach((f, idx) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = idx === 0 ? 'sine' : 'triangle';
+      osc.frequency.setValueAtTime(f, now);
+      gain.gain.setValueAtTime(gains[idx], now);
+      gain.gain.exponentialRampToValueAtTime(0.0008, now + 0.62 - idx * 0.12);
+      osc.connect(gain).connect(ctx.destination);
+      osc.start(now);
+      osc.stop(now + 0.65);
+    });
+
+    // Subtle secondary high twinkle 55ms later
+    const twinkle = ctx.createOscillator();
+    const twGain = ctx.createGain();
+    twinkle.type = 'sine';
+    twinkle.frequency.setValueAtTime(2637.02, now + 0.055);
+    twGain.gain.setValueAtTime(0.11, now + 0.055);
+    twGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.54);
+    twinkle.connect(twGain).connect(ctx.destination);
+    twinkle.start(now + 0.055);
+    twinkle.stop(now + 0.56);
+  }
+
+  /** Urgent warning alert for "まぜるな危険！" (Acid + Chlorine mix block) */
+  public playHazardWarning() {
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    [0, 0.11].forEach((offset) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sawtooth';
+      osc.frequency.setValueAtTime(640, now + offset);
+      osc.frequency.linearRampToValueAtTime(420, now + offset + 0.09);
+      const filt = ctx.createBiquadFilter();
+      filt.type = 'lowpass';
+      filt.frequency.setValueAtTime(1600, now + offset);
+      gain.gain.setValueAtTime(0.14, now + offset);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + offset + 0.1);
+      osc.connect(filt).connect(gain).connect(ctx.destination);
+      osc.start(now + offset);
+      osc.stop(now + offset + 0.11);
+    });
+  }
+
   public dispose() {
     if (this.ctx) {
       void this.ctx.close();

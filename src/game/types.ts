@@ -72,6 +72,61 @@ export type ApartmentLayoutId =
 
 export type WeatherMode = 'dim_day' | 'overcast' | 'rain' | 'heavy_rain';
 
+export type StainKind =
+  | 'dust_spill'
+  | 'pink_mold'
+  | 'oil_grease'
+  | 'nicotine_tar'
+  | 'water_scale'
+  | 'urine_stone'
+  | 'black_mold'
+  | 'rust';
+
+export type CleaningToolId =
+  | 'neutral_mop'
+  | 'alkaline_spray'
+  | 'acid_brush'
+  | 'chlorine_spray'
+  | 'rust_scraper';
+
+export type ChemicalResidue = 'none' | 'acid' | 'chlorine';
+
+export interface CleaningToolDefinition {
+  id: CleaningToolId;
+  hotkey: string;
+  nameJa: string;
+  shortJa: string;
+  chemicalClassJa: string;
+  descJa: string;
+  targetSummaryJa: string;
+  colorHex: string;
+  colorNum: number;
+  actionVerbJa: string;
+}
+
+export interface StainDefinition {
+  kind: StainKind;
+  nameJa: string;
+  shortJa: string;
+  properTool: CleaningToolId;
+  descJa: string;
+  hintJa: string;
+  colorHex: string;
+  colorNum: number;
+  defaultRadius: number;
+}
+
+export interface StainPlacementSpec {
+  kind: StainKind;
+  x: number;
+  y: number;
+  z: number;
+  nx: number;
+  ny: number;
+  nz: number;
+  radius?: number;
+}
+
 export interface CategoryMeta {
   id: TrashCategory;
   nameJa: string;
@@ -113,6 +168,7 @@ export interface StageConfig {
   pileMaxLayers: number;
   dustOpacity: number;
   targetTimeSec: number;
+  stains: StainPlacementSpec[];
 }
 
 export type ActiveSkillId = 'colorSense' | 'magnet' | 'autoSort';
@@ -197,11 +253,19 @@ export interface LookTargetHud {
     | 'stuffed_bag'
     | 'valuable'
     | 'keepsake_box'
-    | 'interior_door';
+    | 'interior_door'
+    | 'cleaning_toolkit'
+    | 'cleaning_dock'
+    | 'stain';
   nameJa: string;
   category?: TrashCategory;
   sizeLabelJa?: '小' | '中' | '大';
   bagFillPct?: number;
+  stainKind?: StainKind;
+  stainProgressPct?: number;
+  stainBlocked?: boolean;
+  stainRecommendedTool?: CleaningToolId;
+  stainResidue?: ChemicalResidue;
   actionHintJa: string;
 }
 
@@ -248,6 +312,12 @@ export interface GameHudState {
   holdingTrash: HeldItemHud | null;
   holdingGokijet: boolean;
   isSpraying: boolean;
+  cleaningMode: boolean;
+  activeCleaningTool: CleaningToolId;
+  isCleaningAction: boolean;
+  stainsTotal: number;
+  stainsCleaned: number;
+  stainsRemaining: number;
   totalBagsSealed: number;
   binFillMap: Partial<Record<TrashCategory, number>>;
   binSealedMap: Partial<Record<TrashCategory, number>>;
